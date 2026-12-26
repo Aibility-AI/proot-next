@@ -42,7 +42,8 @@ Both modes need the kernel's ptrace access check to pass towards every
 tracee. Yama's `kernel.yama.ptrace_scope` of 2 grants that only to a holder
 of `CAP_SYS_PTRACE` in the tracee's user namespace, so on such a host the
 first tracee enters a user namespace of its own before installing the
-filter. The supervisor stays outside and owns it, which is enough. The
+filter, and is served without ptrace. The supervisor stays outside and owns
+it, which is enough. The
 namespace maps your uid and gid onto themselves and nothing else, so other
 users' files read as `nobody` through calls the kernel answers directly
 (`fstat`), supplementary groups read as `nogroup`, and `setgroups` is

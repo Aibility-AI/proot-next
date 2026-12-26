@@ -17,7 +17,10 @@
 //!
 //! The choice is made empirically: a child is forked and the supervisor
 //! tries the accesses it will need on it, first as it is, then inside a user
-//! namespace.  A host where neither works (Yama 3, an LSM policy, a profile
+//! namespace, there without ptrace: a call the kernel makes for a traced
+//! guest names what the supervisor holds open through `/proc/<pid>/fd`, whose
+//! links the kernel lets no process of a namespace below follow.  A host
+//! where neither works (Yama 3, an LSM policy, a profile
 //! that also filters `unshare`) falls back to the guest stub, or where that
 //! is unavailable or ruled out gets an error instead of a guest that hangs.
 //! Without ptrace the path of an exec is rewritten in the program's memory,
@@ -157,11 +160,8 @@ pub fn probe(ptrace_wanted: bool, stub: Option<bool>) -> Result<Access, String> 
     let forced = std::env::var_os("PROOT_USERNS").map(|v| v != "0");
     let userns = UserNs::identity();
     let mut plans: Vec<(bool, bool)> = Vec::new();
-    for ptrace in [ptrace_wanted, false] {
-        for ns in [false, true] {
-            if forced.is_some_and(|f| f != ns) || plans.contains(&(ptrace, ns)) {
-                continue;
-            }
+    for (ptrace, ns) in [(ptrace_wanted, false), (false, false), (false, true)] {
+        if forced.is_none_or(|f| f == ns) && !plans.contains(&(ptrace, ns)) {
             plans.push((ptrace, ns));
         }
     }

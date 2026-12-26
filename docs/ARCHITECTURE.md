@@ -250,7 +250,10 @@ namespace.  So `access.rs` forks a probe child before anything else and
 tries `PTRACE_SEIZE` (when the filter allows ptrace) and a read of a known
 static through `process_vm_readv` or `/proc/<pid>/mem`, first plainly and
 then with the child in a fresh user namespace.  The first plan that works
-wins: ptrace, ptrace in a namespace, no-ptrace, no-ptrace in a namespace.
+wins: ptrace, no-ptrace, no-ptrace in a namespace.  Ptrace does not go with a
+namespace: a traced guest reaches what the supervisor holds open through
+`/proc/<supervisor>/fd`, and the kernel lets no process of a namespace below
+follow those links, so that every `chdir`, for one, was `EACCES`.
 In a namespace the first tracee calls `unshare(CLONE_NEWUSER)` and writes
 an identity map of its own uid and gid before installing the filter; the
 supervisor stays in the initial namespace and owns the new one, which gives
