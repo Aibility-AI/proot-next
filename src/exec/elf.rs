@@ -172,7 +172,7 @@ pub fn classify_file(host_path: &[u8]) -> Result<FileKind> {
     if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
         return Err(libc::EACCES);
     }
-    let mut head = vec![0u8; 4096];
+    let mut head = [0u8; 4096];
     let mut got = 0;
     while got < head.len() {
         match f.read(&mut head[got..]) {
@@ -182,8 +182,12 @@ pub fn classify_file(host_path: &[u8]) -> Result<FileKind> {
             Err(e) => return Err(e.raw_os_error().unwrap_or(libc::EIO)),
         }
     }
-    head.truncate(got);
+    let head = &head[..got];
     let mut read_at = |off: u64, len: usize| -> Result<Vec<u8>> {
+        let start = usize::try_from(off).unwrap_or(usize::MAX);
+        if let Some(there) = start.checked_add(len).and_then(|end| head.get(start..end)) {
+            return Ok(there.to_vec());
+        }
         f.seek(SeekFrom::Start(off))
             .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
         let mut buf = vec![0u8; len];
@@ -191,7 +195,7 @@ pub fn classify_file(host_path: &[u8]) -> Result<FileKind> {
             .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
         Ok(buf)
     };
-    Ok(classify(&head, &mut read_at))
+    Ok(classify(head, &mut read_at))
 }
 
 #[cfg(test)]

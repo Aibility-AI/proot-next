@@ -117,6 +117,8 @@ pub struct ExecPlan {
     /// Whether the program is of a format and for a machine that run here by themselves, see
     /// [`runs_here`]; `binfmt_misc` may have a handler for others.
     pub understood: bool,
+    /// Whether the program is a 32-bit one.
+    pub narrow: bool,
     /// Process setup the trampoline carries out before the exec (a nested
     /// launch); `None` for an ordinary exec, which only takes the trampoline
     /// without ptrace.
@@ -195,6 +197,7 @@ impl ExecPlan {
             host_prog: Vec::new(),
             file: None,
             understood: true,
+            narrow: false,
             trampoline: Some(trampoline),
             user_path: Vec::new(),
             identity: None,
@@ -362,6 +365,7 @@ pub fn plan_in(
     // 2. Decide what the kernel should load.
     let elf = matches!(kind, FileKind::Elf64(_) | FileKind::Elf32(_));
     let understood = runs_here(&kind);
+    let narrow = matches!(kind, FileKind::Elf32(_));
     if let Some(front) = nested::detect(&host_prog, &user_path, &guest_prog, &argv[0], elf && depth == 0) {
         return nested::plan(ctx, view, pid, front, args.all(ctx, pid)?, env);
     }
@@ -444,6 +448,7 @@ pub fn plan_in(
         host_prog,
         file,
         understood,
+        narrow,
         trampoline: None,
         user_path,
         identity,

@@ -517,22 +517,19 @@ fn check_loadable(ctx: &Ctx, plan: &ExecPlan) -> Result<bool> {
                 Ok(exec::elf::FileKind::Elf32(_))
             ));
     }
-    check_executable(plan)?;
-    match exec::elf::classify_file(&plan.exec_path) {
-        Ok(kind) if !exec::runs_here(&kind) => Err(libc::ENOEXEC),
-        Ok(exec::elf::FileKind::Elf64(_)) => Ok(false),
-        Ok(exec::elf::FileKind::Elf32(_)) if shim::has_32bit() => Ok(true),
-        Ok(exec::elf::FileKind::Elf32(_)) => {
-            note!(
-                ctx,
-                1,
-                "{}: 32-bit programs cannot run here (no i386 trampoline)",
-                String::from_utf8_lossy(&plan.guest_prog)
-            );
-            Err(libc::EOPNOTSUPP)
-        }
-        _ => Err(libc::ENOEXEC),
+    if !plan.understood {
+        return Err(libc::ENOEXEC);
     }
+    if plan.narrow && !shim::has_32bit() {
+        note!(
+            ctx,
+            1,
+            "{}: 32-bit programs cannot run here (no i386 trampoline)",
+            String::from_utf8_lossy(&plan.guest_prog)
+        );
+        return Err(libc::EOPNOTSUPP);
+    }
+    Ok(plan.narrow)
 }
 
 /// Answers a [`layout::HELLO`].  The trampoline's: the exec planned for the process has happened, so
