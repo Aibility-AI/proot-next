@@ -124,14 +124,17 @@ static int thread_waits(enum wait how) {
 /* More jumps out of calls than calls can be under way. */
 static int jumps(int on_fifo) {
     handle(jump, 0);
-    alarms(700, 700);
     while (handled < 300)
-        if (sigsetjmp(back, 1) == 0)
+        if (sigsetjmp(back, 1) == 0) {
+            /* Not before there is a place to jump to. */
+            if (!handled)
+                alarms(700, 700);
             for (;;)
                 if (on_fifo)
                     close(open("fifo", O_RDONLY));
                 else
                     served();
+        }
     alarms(0, 0);
     return served();
 }
