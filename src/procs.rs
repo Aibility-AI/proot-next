@@ -22,6 +22,7 @@ use crate::state::View;
 use crate::sys::{Result, SeccompNotif, errno};
 use crate::syscall::rewrites::{Place, Rewrites};
 use crate::syscall::undelivered::Undelivered;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -963,11 +964,13 @@ impl ProcTable {
     /// * `child` - The new process.
     fn take_fork(&self, parent: i32, child: i32) -> Option<TraceeInfo> {
         let queued: Vec<Fork> = self.forks.lock().unwrap().get(&parent)?.iter().cloned().collect();
-        let start = start_ticks(child);
+        let start = OnceCell::new();
         // Threads that fork at once have a snapshot each: the child's is its own forker's.
         let made = queued.iter().find(|f| match f.child(parent) {
             Some(made) => made == Some(child),
-            None => start.is_none_or(|start| started_in(start, f.state.forked_at)),
+            None => start
+                .get_or_init(|| start_ticks(child))
+                .is_none_or(|start| started_in(start, f.state.forked_at)),
         })?;
         let mut forks = self.forks.lock().unwrap();
         let queue = forks.get_mut(&parent)?;
