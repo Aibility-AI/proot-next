@@ -35,7 +35,7 @@ use core::ffi::c_char;
 fn page() -> usize {
     (unsafe { libc::getauxval(libc::AT_PAGESZ) } as usize).max(4096)
 }
-/// Most bytes of program headers read on any page size; the kernel takes a page of them at most.
+/// Most bytes of program headers read, as the kernel has it; it took no more than a page once.
 const PHDRS_MAX: usize = 65536;
 /// Past the last address a segment may end at, before the load bias.
 #[cfg(target_pointer_width = "64")]
@@ -356,7 +356,7 @@ fn headers(fd: i32, slot: usize) -> Result<Headers, Failure> {
     let phoff = word_at(&e, E_PHOFF);
     let phentsize = u16_at(&e, E_PHENTSIZE) as usize;
     let phnum = u16_at(&e, E_PHNUM) as usize;
-    if phentsize != PHDR_SIZE || phnum == 0 || phnum > page().min(PHDRS_MAX) / PHDR_SIZE {
+    if phentsize != PHDR_SIZE || phnum == 0 || phnum > PHDRS_MAX / PHDR_SIZE {
         return Err(fail(libc::ENOEXEC, b"unsupported program headers"));
     }
     let raw = unsafe { &mut (&mut *core::ptr::addr_of_mut!(PHDRS))[slot][..phnum * PHDR_SIZE] };

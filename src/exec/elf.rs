@@ -41,11 +41,9 @@ pub enum FileKind {
     Other,
 }
 
-/// Most bytes of program headers the kernel reads: a page, and no more than 64 KB.
-fn phdrs_max() -> usize {
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    usize::try_from(page).unwrap_or(4096).min(65536)
-}
+/// Most bytes of program headers the kernel reads.  It read no more than a page once, and such a
+/// kernel refuses by itself what it is given to load.
+const PHDRS_MAX: usize = 65536;
 
 /// Where the fields of one ELF class are.
 struct Class {
@@ -123,7 +121,7 @@ pub fn classify(head: &[u8], read_at: &mut dyn FnMut(u64, usize) -> Result<Vec<u
             return FileKind::Other;
         };
     let phnum = number(head, class.phentsize + 2, 2) as usize;
-    if !matches!(kind, ET_EXEC | ET_DYN) || !(1..=phdrs_max() / class.phdr).contains(&phnum) {
+    if !matches!(kind, ET_EXEC | ET_DYN) || !(1..=PHDRS_MAX / class.phdr).contains(&phnum) {
         return FileKind::Other;
     }
     let len = class.phdr * phnum;
@@ -317,7 +315,7 @@ mod tests {
 
     #[test]
     fn finds_the_interpreter_after_as_many_headers_as_the_kernel_reads() {
-        let most = phdrs_max() / 56;
+        let most = PHDRS_MAX / 56;
         for (n, found) in [(65, true), (most, true), (most + 1, false)] {
             let mut f = fake_elf(b"/guest/ld.so\0hidden");
             let header = f[64..120].to_vec();

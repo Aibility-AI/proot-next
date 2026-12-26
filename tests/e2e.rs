@@ -1791,11 +1791,11 @@ fn exec_cases(cases: &[&str], native: &str) {
     exec_cases_but(cases, native, None);
 }
 
-/// [`exec_cases`], with a case the guest-stub mode refuses where the kernel does not.
+/// [`exec_cases`], with a case that kernels began to run lately.
 ///
 /// # Arguments
-/// * `refused` - The case: its line may be `ENOEXEC` there whatever the native one is.
-fn exec_cases_but(cases: &[&str], native: &str, refused: Option<&str>) {
+/// * `newer` - The case: where the kernel refuses it with `ENOEXEC`, a guest may run it.
+fn exec_cases_but(cases: &[&str], native: &str, newer: Option<&str>) {
     let tmp = tmpdir("execcases");
     let d = tmp.path().to_path_buf();
     let bin = compile_probe("execcases", &d);
@@ -1820,10 +1820,13 @@ fn exec_cases_but(cases: &[&str], native: &str, refused: Option<&str>) {
         let o = run(&args);
         let got = stdout(&o).replace(dir.to_str().unwrap(), d.join("0").to_str().unwrap());
         let mut got = numberless(&got);
-        let own = refused.map(|case| format!("{case}: execve: ENOEXEC"));
-        if let (Some(case), Some(own), "guest-stub") = (refused, own, mode) {
-            let native = want.lines().find(|l| l.starts_with(&format!("{case}: ")));
-            got = got.replace(&own, native.unwrap_or(&own));
+        let refused = newer.map(|case| format!("{case}: execve: ENOEXEC"));
+        if let (Some(case), Some(refused)) = (newer, refused.filter(|line| want.contains(line))) {
+            let ran = got
+                .lines()
+                .find(|l| l.starts_with(&format!("{case}: argc 2 ")))
+                .map(String::from);
+            got = got.replace(ran.as_deref().unwrap_or(&refused), &refused);
         }
         for (want, got) in want.lines().zip(got.lines()) {
             assert_eq!(got, want, "{mode}");
@@ -1950,8 +1953,8 @@ fn execveat_finds_its_program_as_the_kernel_does() {
 }
 
 /// The first line of a script and the headers of a program are read as the kernel reads them: up
-/// to 255 bytes of the one, five scripts in a row, and a page of the other.  Newer kernels read up
-/// to 64 KB of headers; the guest-stub mode's loader keeps to the page.
+/// to 255 bytes of the one, five scripts in a row, and 64 KB of the other, of which older kernels
+/// read no more than a page.
 #[test]
 fn an_exec_reads_scripts_and_headers_as_the_kernel_does() {
     exec_cases_but(
