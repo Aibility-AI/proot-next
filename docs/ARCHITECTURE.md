@@ -256,7 +256,11 @@ an identity map of its own uid and gid before installing the filter; the
 supervisor stays in the initial namespace and owns the new one, which gives
 it every capability there.  The tracer seizes the child after receiving the
 listener, by which time the child is inside.  `PTRACE_SEIZE` on itself is
-no use as a probe: it answers `ESRCH` at scope 2 as everywhere else.  When
+no use as a probe: it answers `ESRCH` at scope 2 as everywhere else.
+Without ptrace an exec's path is rewritten where it is, often a constant in
+read-only memory, which a kernel may refuse the supervisor
+(`proc_mem.force_override`, since Linux 6.12): a no-ptrace plan needs a write
+to the static to work too, unless the guest stub is ruled out.  When
 no plan works the guest-stub mode below takes over; where it cannot (not
 x86_64 or aarch64, or `PROOT_GUEST_STUB=0`) the launch fails with exit 1 rather than
 serving a guest whose memory it cannot read (a no-ptrace guest hung at the

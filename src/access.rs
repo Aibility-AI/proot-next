@@ -20,6 +20,9 @@
 //! namespace.  A host where neither works (Yama 3, an LSM policy, a profile
 //! that also filters `unshare`) falls back to the guest stub, or where that
 //! is unavailable or ruled out gets an error instead of a guest that hangs.
+//! Without ptrace the path of an exec is rewritten in the program's memory,
+//! read-only as a constant is.  A kernel told to refuse that
+//! (`proc_mem.force_override`, since Linux 6.12) is left to the guest stub.
 //! The child also opens the supervisor's own `/proc/<pid>/mem` the way a
 //! tracee would, and the supervisor, which opens files on its tracees'
 //! behalf, refuses them that file with the kernel's answer to the child (see
@@ -112,6 +115,8 @@ fn write_file(path: &std::ffi::CStr, text: &std::ffi::CStr) -> Result<(), i32> {
 struct Trial {
     /// Whether the supervisor could read the child's memory, or the errno.
     memory: Result<(), i32>,
+    /// Whether the supervisor could write memory the child itself may only read.
+    read_only: Result<(), i32>,
     /// Whether the child could be ptraced, or its errno.
     ptrace: Result<(), i32>,
     /// Whether the child could open the supervisor's `/proc/<pid>/mem`, or its errno.
@@ -168,7 +173,12 @@ pub fn probe(ptrace_wanted: bool, stub: Option<bool>) -> Result<Access, String> 
             *slot = Some(trial(ns.then_some(&userns), ptrace_wanted));
         }
         let t = slot.as_ref().unwrap();
-        if t.memory.is_ok() && (!ptrace || t.ptrace.is_ok()) {
+        let served = if ptrace {
+            t.ptrace.is_ok()
+        } else {
+            t.read_only.is_ok() || stub.is_none()
+        };
+        if t.memory.is_ok() && served {
             return Ok(Access {
                 ptrace,
                 userns: ns.then_some(userns),
@@ -197,6 +207,7 @@ pub fn probe(ptrace_wanted: bool, stub: Option<bool>) -> Result<Access, String> 
 fn trial(userns: Option<&UserNs>, try_ptrace: bool) -> Trial {
     let failed = |e: i32| Trial {
         memory: Err(e),
+        read_only: Err(e),
         ptrace: Err(e),
         own_mem: Err(e),
     };
@@ -251,6 +262,7 @@ fn trial(userns: Option<&UserNs>, try_ptrace: bool) -> Trial {
         } else {
             Trial {
                 memory: read_marker(pid),
+                read_only: write_marker(pid),
                 ptrace: if try_ptrace { seize(pid) } else { Err(libc::ENOSYS) },
                 own_mem: if status[1] == 0 { Ok(()) } else { Err(status[1]) },
             }
@@ -300,6 +312,31 @@ fn read_marker(pid: i32) -> Result<(), i32> {
     let e = errno();
     unsafe { libc::close(fd) };
     if n == 8 && value == MARKER { Ok(()) } else { Err(e) }
+}
+
+/// Writes [`MARKER`], which is a constant, over itself in the child the way the path of an exec is
+/// rewritten there.
+///
+/// # Arguments
+/// * `pid` - The probe child, a copy of this address space.
+///
+/// # Errors
+/// The errno of `/proc/<pid>/mem`.
+fn write_marker(pid: i32) -> Result<(), i32> {
+    let path = CString::new(format!("/proc/{pid}/mem")).unwrap();
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(errno());
+    }
+    let at = &raw const MARKER;
+    let n = unsafe { libc::pwrite64(fd, at.cast(), 8, at as i64) };
+    let e = errno();
+    unsafe { libc::close(fd) };
+    match n {
+        8 => Ok(()),
+        n if n < 0 => Err(e),
+        _ => Err(libc::EFAULT),
+    }
 }
 
 /// Seizes the probe child; it is killed right after, which ends the trace.
@@ -377,13 +414,14 @@ mod tests {
         }
     }
 
-    /// The guest stub is taken where nothing else reaches a child, anywhere
-    /// when forced, and never when ruled out.
+    /// The guest stub is taken where nothing else reaches a child or may write its constants,
+    /// anywhere when forced, and never when ruled out.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn the_guest_stub_is_the_last_resort_when_asked_for() {
         let a = probe(true, Some(false)).expect("the guest stub needs no access");
-        assert_eq!(a.trap_mode, probe(true, None).is_err());
+        let enough = |a: &Access| a.ptrace || trial(a.userns.as_ref(), false).read_only.is_ok();
+        assert_eq!(a.trap_mode, !probe(true, None).is_ok_and(|a| enough(&a)));
         assert!(probe(true, Some(true)).unwrap().trap_mode);
     }
 
