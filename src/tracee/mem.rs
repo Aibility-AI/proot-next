@@ -389,7 +389,7 @@ fn demoted<T>(pid: u32, again: impl FnOnce() -> Result<T>) -> Option<Result<T>> 
 /// and one past the user's half of the address space `EINVAL`.
 fn fault() -> i32 {
     match errno() {
-        libc::EIO | libc::EINVAL => libc::EFAULT,
+        libc::EIO | libc::EINVAL | libc::EOVERFLOW => libc::EFAULT,
         e => e,
     }
 }
