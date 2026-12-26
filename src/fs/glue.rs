@@ -258,6 +258,21 @@ mod tests {
         Fs::new(&config)
     }
 
+    /// [`remove`], once no other process has the locks: a program another test starts just now has
+    /// them too until its exec.
+    fn remove_unshared(placeholders: &[Placeholder]) {
+        let held = placeholders.iter().filter_map(|p| p.held.as_ref());
+        for file in held {
+            for _ in 0..100 {
+                if flock(file, libc::LOCK_EX | libc::LOCK_NB) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        remove(placeholders);
+    }
+
     #[test]
     fn creates_file_and_directory_mount_points_and_removes_them() {
         let tmp = scratch("basic");
@@ -283,7 +298,7 @@ mod tests {
         };
         assert_eq!((mode("opt"), mode("opt/a")), (0o755, 0o755));
         assert_eq!(made.len(), 4);
-        remove(&made);
+        remove_unshared(&made);
         assert!(!root.join("etc/vk/icd.json").exists());
         assert!(!root.join("opt").exists());
         assert!(root.join("etc/vk").is_dir());
@@ -328,7 +343,7 @@ mod tests {
         assert!(!ro.join("inner").exists());
         assert!(!root.join("etc/missing").exists());
         assert_eq!(fs::read(root.join("etc/hosts")).unwrap(), b"real");
-        remove(&made);
+        remove_unshared(&made);
         assert!(!root.join("tmp").exists());
     }
 
@@ -357,7 +372,7 @@ mod tests {
         drop(first);
         let second = create(&fs_view);
         assert!(second.iter().map(|p| &p.path).eq(&made));
-        remove(&second);
+        remove_unshared(&second);
         assert!(!root.join("etc/new").exists());
         assert!(root.join("etc/shipped").exists());
     }
@@ -384,7 +399,7 @@ mod tests {
         remove(&first);
         drop(first);
         assert!(root.join("etc/a").exists() && root.join("etc/b").exists());
-        remove(&second);
+        remove_unshared(&second);
         assert!(!root.join("etc").exists());
     }
 
