@@ -291,11 +291,10 @@ pub fn detranslate_path(fs: &Fs, host: &[u8]) -> Vec<u8> {
 /// * `host` - Host path to read.
 pub fn read_link(host: &[u8]) -> Result<Vec<u8>> {
     let c = std::ffi::CString::new(host.to_vec()).map_err(|_| libc::EINVAL)?;
-    let mut buf = vec![0u8; PATH_MAX];
+    let mut buf = [0u8; PATH_MAX];
     let n = unsafe { libc::readlink(c.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
     if n < 0 {
         return Err(crate::sys::errno());
     }
-    buf.truncate(n as usize);
-    Ok(buf)
+    Ok(buf[..n as usize].to_vec())
 }

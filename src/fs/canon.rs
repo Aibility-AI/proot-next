@@ -980,7 +980,7 @@ fn fstat_mode(fd: &OwnedFd) -> Result<u32> {
 /// `readlinkat(2)` of `name` inside `dir`, as bytes.
 pub fn readlinkat(dir: &OwnedFd, name: &[u8]) -> Result<Vec<u8>> {
     let c = cstr(name)?;
-    let mut buf = vec![0u8; PATH_MAX];
+    let mut buf = [0u8; PATH_MAX];
     let n = unsafe {
         libc::readlinkat(
             dir.as_raw_fd(),
@@ -992,8 +992,7 @@ pub fn readlinkat(dir: &OwnedFd, name: &[u8]) -> Result<Vec<u8>> {
     if n < 0 {
         return Err(errno());
     }
-    buf.truncate(n as usize);
-    Ok(buf)
+    Ok(buf[..n as usize].to_vec())
 }
 
 /// `readlink(2)` on a host path, as bytes.

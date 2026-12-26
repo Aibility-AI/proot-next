@@ -187,7 +187,20 @@ pub fn raise_descriptor_limit() {
 /// # Errors
 /// That of the read.
 pub fn proc_text(path: impl AsRef<std::path::Path>) -> std::io::Result<String> {
-    let bytes = std::fs::read(path)?;
+    use std::io::Read;
+    // Most fit in the first read, for which `std::fs::read` takes eight small ones: such a file
+    // has no size to go by.
+    let mut file = std::fs::File::open(path)?;
+    let mut head = [0u8; 4096];
+    let mut bytes = Vec::new();
+    loop {
+        match file.read(&mut head) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&head[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
     Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
