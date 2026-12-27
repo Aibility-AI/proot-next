@@ -61,17 +61,17 @@ c() {  # c NAME BODY
     run "$top/bin/bwrap" "$2" "$top/ours" ${NESTED:+"$proot" -r / -b "$top/bin:/bwrap-diff"}
     if cmp -s "$top/real" "$top/ours"; then
         same=$((same + 1))
-        [ -z "${VERBOSE:-}" ] || { echo "same    $1"; sed 's/^/        /' "$top/real"; }
+        [[ -z "${VERBOSE:-}" ]] || { echo "same    $1"; sed 's/^/        /' "$top/real"; }
         return
     fi
     case "$1" in
         '~'*) known=$((known + 1)); echo "known   $1" ;;
         *) differ=$((differ + 1)); echo "DIFFERS $1" ;;
     esac
-    [ -n "${QUIET:-}" ] || diff -u --label bubblewrap --label proot-next "$top/real" "$top/ours" | sed 's/^/        /'
+    [[ -n "${QUIET:-}" ]] || diff -u --label bubblewrap --label proot-next "$top/real" "$top/ours" | sed 's/^/        /'
 }
 
 # shellcheck source=scripts/bwrap-diff-cases.sh
 . "$(dirname "$(readlink -f "$0")")/bwrap-diff-cases.sh"
 echo "$same the same, $differ different, $known different by design"
-[ "$differ" = 0 ]
+[[ "$differ" = 0 ]]
