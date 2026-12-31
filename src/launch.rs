@@ -161,6 +161,11 @@ fn supervise(config: Config) -> Result<i32, String> {
         Err(e) => return Err(e),
     };
     let no_ptrace = !access.ptrace;
+    #[cfg(feature = "android-compat")]
+    if no_ptrace || access.trap_mode {
+        return Err("Android compatibility requires ptrace and seccomp notifications".into());
+    }
+
     let mut ctx = Ctx::new(config, no_ptrace);
     ctx.own_mem = access.own_mem;
     if access.trap_mode {

@@ -748,6 +748,7 @@ fn open_dir(fs: &Fs, guest: &[u8], seen: u64) -> Result<Option<Arc<OwnedFd>>> {
 /// # Errors
 /// `ELOOP` when it is a symlink, `ENOTDIR` when it is anything else,
 /// `ENOENT` when it is missing, as `openat2` reports them.
+#[cfg(not(feature = "android-compat"))]
 fn open_dir_component(dir: &OwnedFd, comp: &[u8], limits: u64) -> Result<OwnedFd> {
     #[repr(C)]
     struct OpenHow {
@@ -775,6 +776,11 @@ fn open_dir_component(dir: &OwnedFd, comp: &[u8], limits: u64) -> Result<OwnedFd
     }
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
+
+#[cfg(feature = "android-compat")]
+pub(crate) use crate::android::compatibility::access_fd as android_access_fd;
+#[cfg(feature = "android-compat")]
+use crate::android::compatibility::open_dir_component;
 
 /// Opens the directory a `/proc` link leads to as an `O_PATH` descriptor.
 fn open_link_dir(link: &[u8]) -> Result<OwnedFd> {
@@ -969,7 +975,7 @@ fn fstatat_mode(dir: &OwnedFd, name: &[u8]) -> Result<u32> {
 }
 
 /// `st_mode` of an open descriptor.
-fn fstat_mode(fd: &OwnedFd) -> Result<u32> {
+pub(crate) fn fstat_mode(fd: &OwnedFd) -> Result<u32> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
         return Err(errno());
@@ -1271,5 +1277,82 @@ mod tests {
     fn cleans_lexically() {
         assert_eq!(lexical_clean(b"/a//b/./../c"), b"/a/c".to_vec());
         assert_eq!(lexical_clean(b"/.."), b"/".to_vec());
+    }
+}
+
+#[cfg(all(test, feature = "android-compat"))]
+mod android_component_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn pinned_directory_component_accepts_directories_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("child")).unwrap();
+        std::fs::write(root.join("file"), b"fixture").unwrap();
+        symlink("child", root.join("link")).unwrap();
+        symlink("/proc/self/fd", root.join("magic")).unwrap();
+        let pin = open_link_dir(root.as_os_str().as_encoded_bytes()).unwrap();
+        assert!(open_dir_component(&pin, b"child", 0).is_ok());
+        assert_eq!(open_dir_component(&pin, b"file", 0).unwrap_err(), libc::ENOTDIR);
+        assert_eq!(open_dir_component(&pin, b"missing", 0).unwrap_err(), libc::ENOENT);
+        assert_eq!(open_dir_component(&pin, b"link", 0).unwrap_err(), libc::ELOOP);
+        assert_eq!(open_dir_component(&pin, b"magic", 0).unwrap_err(), libc::ELOOP);
+    }
+
+    #[test]
+    fn malformed_components_and_mount_restrictions_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let pin = open_link_dir(temp.path().as_os_str().as_encoded_bytes()).unwrap();
+        for comp in [b"".as_slice(), b".", b"..", b"/etc", b"a/b"] {
+            assert_eq!(open_dir_component(&pin, comp, 0).unwrap_err(), libc::EINVAL);
+        }
+        assert_eq!(
+            open_dir_component(&pin, b"child", libc::RESOLVE_NO_XDEV).unwrap_err(),
+            libc::EOPNOTSUPP
+        );
+    }
+
+    #[test]
+    fn a_renamed_directory_descriptor_is_not_redirected_by_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("child")).unwrap();
+        std::fs::create_dir(root.join("child/target")).unwrap();
+        let pin = open_link_dir(root.as_os_str().as_encoded_bytes()).unwrap();
+        let held = open_dir_component(&pin, b"child", 0).unwrap();
+        std::fs::rename(root.join("child"), root.join("moved")).unwrap();
+        symlink("/proc", root.join("child")).unwrap();
+        assert!(open_dir_component(&held, b"target", 0).is_ok());
+        assert_eq!(open_dir_component(&pin, b"child", 0).unwrap_err(), libc::ELOOP);
+    }
+}
+
+#[cfg(all(test, feature = "android-compat"))]
+mod android_access_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn access_checks_pinned_object_and_rejects_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("file"), b"fixture").unwrap();
+        symlink("file", root.join("link")).unwrap();
+        let parent = open_link_dir(root.as_os_str().as_encoded_bytes()).unwrap();
+        let file = open_at(&parent, b"file", libc::O_NOFOLLOW).unwrap();
+        let link = open_at(&parent, b"link", libc::O_NOFOLLOW).unwrap();
+        assert_eq!(android_access_fd(&file, libc::F_OK, false), Ok(0));
+        assert_eq!(android_access_fd(&file, libc::R_OK, true), Ok(0));
+        assert_eq!(android_access_fd(&link, libc::F_OK, false), Err(libc::EOPNOTSUPP));
+        std::fs::rename(root.join("file"), root.join("moved")).unwrap();
+        symlink("/proc/self/mem", root.join("file")).unwrap();
+        assert_eq!(android_access_fd(&file, libc::F_OK, false), Ok(0));
+        let replaced = open_at(&parent, b"file", libc::O_NOFOLLOW).unwrap();
+        assert_eq!(
+            android_access_fd(&replaced, libc::F_OK, false),
+            Err(libc::EOPNOTSUPP)
+        );
     }
 }

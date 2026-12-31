@@ -20,6 +20,8 @@
 
 pub mod abi;
 mod access;
+#[cfg(feature = "android-compat")]
+mod android;
 pub mod cli;
 pub mod config;
 mod exec;

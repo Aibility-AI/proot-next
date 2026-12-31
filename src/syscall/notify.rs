@@ -1155,8 +1155,13 @@ fn fake_proc_cmdline(ctx: &Ctx, rest: &[u8], text: &[u8]) -> Result<Option<i32>>
 /// * `content` - Bytes the file holds.
 fn readonly_memfd(name: &str, content: &[u8]) -> Result<i32> {
     let name = CString::new(name).unwrap();
-    let fd =
-        check(unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC) })? as i32;
+    let flags = libc::MFD_CLOEXEC
+        | if cfg!(feature = "android-compat") {
+            libc::MFD_ALLOW_SEALING
+        } else {
+            0
+        };
+    let fd = check(unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), flags) })? as i32;
     let mut off = 0;
     while off < content.len() {
         let n = unsafe { libc::write(fd, content[off..].as_ptr() as *const _, content.len() - off) };
@@ -1168,10 +1173,20 @@ fn readonly_memfd(name: &str, content: &[u8]) -> Result<i32> {
     }
     let link = CString::new(format!("/proc/self/fd/{fd}")).unwrap();
     let ro = unsafe { libc::open(link.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    unsafe { libc::close(fd) };
     if ro < 0 {
-        return Err(crate::sys::errno());
+        let error = crate::sys::errno();
+        #[cfg(feature = "android-compat")]
+        if error == libc::EACCES || error == libc::EPERM {
+            // Android SELinux may forbid reopening a memfd via procfs. A
+            // sealed, rewound memfd remains immutable to the receiving task.
+            if crate::android::compatibility::seal_readonly(fd) {
+                return Ok(fd);
+            }
+        }
+        unsafe { libc::close(fd) };
+        return Err(error);
     }
+    unsafe { libc::close(fd) };
     Ok(ro)
 }
 
@@ -1215,6 +1230,7 @@ fn created_mode(r: &Req, parent: i32, name: &CStr, flags: i64, mode: i64) -> i64
 /// # Errors
 /// `EINVAL` for one shorter than the first version, `E2BIG` for one with more in it than
 /// this version knows.
+#[cfg(not(feature = "android-compat"))]
 fn open_how(r: &Req) -> Result<[u64; 3]> {
     const VERSION_0: usize = 24;
     let size = r.arg(3) as usize;
@@ -1236,6 +1252,15 @@ fn open_how(r: &Req) -> Result<[u64; 3]> {
 /// What `RESOLVE_*` holds the lookup to is held to by the walk, in the guest's own
 /// namespace; the supervisor's open is left the mount crossing, and bits the kernel is to
 /// refuse.
+// Do not silently downgrade the guest's requested openat2 restrictions.
+// The Android compatibility port deliberately rejects this interface until
+// equivalent semantics can be demonstrated.
+#[cfg(feature = "android-compat")]
+fn do_openat2(_r: &Req) -> Result<Outcome> {
+    Err(libc::ENOSYS)
+}
+
+#[cfg(not(feature = "android-compat"))]
 fn do_openat2(r: &Req) -> Result<Outcome> {
     const SCOPED: u64 = libc::RESOLVE_BENEATH | libc::RESOLVE_IN_ROOT;
     const WALKED: u64 = SCOPED | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
@@ -1450,10 +1475,28 @@ fn do_access(r: &Req, dirfd: i32, path: &[u8], mode: i64, flags: i64) -> Result<
     };
     let resolved = flags_first(looked, flags, AT_FLAGS | libc::AT_EACCESS)?;
     r.valid()?;
-    let (dfd, c, nofollow) = resolved.at(!follow(flags))?;
-    let answered = libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH;
-    let host_flags = other_flags(flags, answered) | nofollow_flag(nofollow);
-    let rc = check(unsafe { libc::syscall(libc::SYS_faccessat2, dfd, c.as_ptr(), mode, host_flags) })?;
+    #[cfg(not(feature = "android-compat"))]
+    let rc = {
+        let (dfd, c, nofollow) = resolved.at(!follow(flags))?;
+        let answered = libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH;
+        let host_flags = other_flags(flags, answered) | nofollow_flag(nofollow);
+        check(unsafe { libc::syscall(libc::SYS_faccessat2, dfd, c.as_ptr(), mode, host_flags) })?
+    };
+    #[cfg(feature = "android-compat")]
+    let rc = retrying(|| {
+        let current = if flags & libc::AT_EMPTY_PATH as i64 != 0 {
+            r.translate_or_dirfd(dirfd, path, follow(flags))?
+        } else {
+            r.translate(dirfd, path, follow(flags))?
+        };
+        // Keep any write check paired with the current resolution; the original
+        // check below also remains in place.
+        if mode & libc::W_OK as i64 != 0 {
+            r.check_writable(&current)?;
+        }
+        let (fd, _) = current.object(follow(flags))?;
+        crate::fs::canon::android_access_fd(&fd, mode as i32, flags & libc::AT_EACCESS as i64 != 0)
+    })?;
     // A device or a FIFO is written to whatever its mount is.
     if mode & libc::W_OK as i64 != 0
         && let Err(e) = r.check_writable(&resolved)

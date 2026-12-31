@@ -670,12 +670,24 @@ fn set_cwd(r: &Req, dirfd: i32, path: &[u8]) -> Result<Outcome> {
         if mode & libc::S_IFMT != libc::S_IFDIR {
             return Err(libc::ENOTDIR);
         }
-        let (dfd, c, nofollow) = resolved.at(false)?;
-        let flags = if nofollow { libc::AT_SYMLINK_NOFOLLOW } else { 0 };
-        if unsafe { libc::syscall(libc::SYS_faccessat2, dfd, c.as_ptr(), libc::X_OK, flags) } < 0 {
-            return Err(errno());
-        }
-        let (dir, _) = resolved.object(true)?;
+        #[cfg(not(feature = "android-compat"))]
+        let (dir, _) = {
+            let (dfd, c, nofollow) = resolved.at(false)?;
+            let flags = if nofollow { libc::AT_SYMLINK_NOFOLLOW } else { 0 };
+            if unsafe { libc::syscall(libc::SYS_faccessat2, dfd, c.as_ptr(), libc::X_OK, flags) } < 0 {
+                return Err(errno());
+            }
+            resolved.object(true)?
+        };
+        #[cfg(feature = "android-compat")]
+        let (dir, _) = {
+            let (dir, mode) = resolved.object(true)?;
+            if mode & libc::S_IFMT != libc::S_IFDIR {
+                return Err(libc::ENOTDIR);
+            }
+            crate::fs::canon::android_access_fd(&dir, libc::X_OK, false)?;
+            (dir, mode)
+        };
         Ok(Cwd::held(resolved.guest, dir))
     })?;
     r.valid()?;

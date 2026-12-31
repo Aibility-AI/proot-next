@@ -23,6 +23,9 @@ path = "src/main.rs"
 name = "hot_paths"
 harness = false
 
+[features]
+android-compat = []
+
 [dependencies]
 libc = "0.2"
 
