@@ -45,11 +45,11 @@ const SHIM: &[u8] = include_bytes!("shim/bin/shim-x86_64");
 const SHIM: &[u8] = include_bytes!("shim/bin/shim-aarch64");
 /// The 32-bit trampoline, which loads the compat ABI's programs in the
 /// guest-stub mode: i386 on x86_64, 32-bit ARM on aarch64.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(feature = "android-compat")))]
 const SHIM32: Option<&[u8]> = Some(include_bytes!("shim/bin/shim-i686"));
 /// The 32-bit trampoline, which loads the compat ABI's programs in the
 /// guest-stub mode: i386 on x86_64, 32-bit ARM on aarch64.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(feature = "android-compat")))]
 const SHIM32: Option<&[u8]> = Some(include_bytes!("shim/bin/shim-armv7"));
 
 /// Name of the trampoline inside the alias directory.
@@ -138,6 +138,7 @@ fn beside(base: &Path) -> std::io::Result<PathBuf> {
 ///
 /// # Arguments
 /// * `dir` - Directory to install into.
+#[cfg(not(feature = "android-compat"))]
 fn install_in(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let runs = |name: &str, bytes: &[u8]| -> std::io::Result<std::process::Output> {
@@ -162,6 +163,16 @@ fn install_in(dir: &Path) -> std::io::Result<()> {
         runs(crate::guest_stub::layout::LOADER_NAME, &bytes).is_ok_and(|o| o.status.code() == Some(126))
     });
     let _ = HAS_LOADER.set(ok);
+    Ok(())
+}
+
+/// Installs the APK-native loader without executing a writable copied trampoline.
+#[cfg(feature = "android-compat")]
+fn install_in(dir: &Path) -> std::io::Result<()> {
+    let expected = loader_bytes(SHIM).ok_or_else(|| std::io::Error::other("missing loader role marker"))?;
+    crate::android::loader::install(dir, &expected)?;
+    let _ = HAS_32BIT.set(false);
+    let _ = HAS_LOADER.set(true);
     Ok(())
 }
 
