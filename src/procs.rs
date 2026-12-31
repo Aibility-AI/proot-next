@@ -132,6 +132,9 @@ pub type Call = (i64, [u64; 6]);
 /// What the supervisor remembers about one tracee process.
 #[derive(Clone, Debug, Default)]
 pub struct TraceeInfo {
+    #[cfg(feature = "android-workbench")]
+    /// Whether this tracee has entered the managed browser scope. Inherited on fork.
+    pub browser_scoped: bool,
     /// Virtual identity under `-0`; `None` until the process changes it.
     pub ids: Option<Ids>,
     /// Supplementary groups set with `setgroups` under `-0`.

@@ -25,6 +25,7 @@ harness = false
 
 [features]
 android-compat = []
+android-workbench = ["android-compat"]
 
 [dependencies]
 libc = "0.2"
