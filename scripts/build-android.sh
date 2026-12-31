@@ -32,14 +32,21 @@ if [[ "$(rustc --version)" != 'rustc 1.97.1 '* ]]; then
     printf 'Select the pinned Rust toolchain 1.97.1 (see docs/android/ANDROID.md).\n' >&2
     exit 1
 fi
-if [[ -n "${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}${RUSTC:-}${RUSTC_WRAPPER:-}${RUSTC_WORKSPACE_WRAPPER:-}" ]]; then
+if [[ -n "${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}${RUSTC:-}${RUSTC_WRAPPER:-}${RUSTC_WORKSPACE_WRAPPER:-}" ||
+      -n "${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS:-}${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER:-}" ]]; then
     printf 'Unset custom Rust flags and compiler wrappers before building.\n' >&2
     exit 1
 fi
 
 target=aarch64-unknown-linux-musl
 features=android-workbench
-cargo build --locked --release --no-default-features --features "$features" \
+source_prefix=/usr/src/proot-next
+# Remap checkout paths without replacing the target linker flags in .cargo/config.toml.
+# Cargo merges the additional array entry with the existing target rustflags.
+remap=$(python3 -c 'import json, sys; print(json.dumps([sys.argv[1]], ensure_ascii=False))' \
+    "--remap-path-prefix=$root=$source_prefix")
+cargo --config "target.$target.rustflags=$remap" build --locked --release \
+    --no-default-features --features "$features" \
     --target "$target" --target-dir "$root/target" --bin proot
 
 mkdir -p "$(dirname "$out")"
@@ -73,8 +80,8 @@ done
 
 cp "$root/LICENSE" "$stage/LICENSE"
 {
-    printf 'commit=%s\ntarget=%s\nfeatures=%s\nbuild_root=%s\n' \
-        "$(git rev-parse HEAD)" "$target" "$features" "$root"
+    printf 'commit=%s\ntarget=%s\nfeatures=%s\nsource_prefix=%s\n' \
+        "$(git rev-parse HEAD)" "$target" "$features" "$source_prefix"
     rustc -Vv
     cargo -V
     sha256sum Cargo.lock .cargo/config.toml src/exec/shim/bin/shim-aarch64

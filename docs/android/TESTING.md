@@ -21,6 +21,8 @@ pre-commit run --all-files
 
 The rootfs helper uses a floating image tag but verifies downloaded layers; record the image version and manifest digest for repeatable comparisons. Report skipped probes and rootfs cases explicitly. Test the ordinary Linux desktop entry point (proot-apps), and Steam webhelper in selkies where bwrap mode was changed, as required by upstream instructions.
 
+Build the native bundle from two clean checkouts at different absolute paths using the pinned toolchain and [build script](ANDROID.md#native-build). Compare all staged files byte for byte (including the two ELF artifacts, build provenance, and checksums). Record the actual checkout paths and digests. A matched build on a single host is evidence of source-path independence; it does not establish cross-host reproducibility.
+
 The Android feature build has Android-specific loader/path restrictions and cannot execute its normal app startup on generic Linux. Run its applicable unit tests there, its cross build via [the native build procedure](ANDROID.md#native-build), and its end-to-end tests in a real ordinary Android application UID. Feature-free Linux tests cannot substitute for Android kernel and SELinux coverage.
 
 Also run Clippy and library tests for `android-compat` alone. Maintain test coverage for unsupported syscalls, pathname traversal, loader byte identity, credential and descriptor scope, relay reservation and cleanup, and failed operation recovery. Add a regression case for each application failure found. If any checks fail because of a restricted host or unavailable tool, record the exact failure and rerun on a capable host rather than dropping the test.

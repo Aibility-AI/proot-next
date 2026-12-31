@@ -34,7 +34,7 @@ The output directory must not exist. The script builds the `proot` binary from t
 
 Verify with `(cd /tmp/proot-next-android-build && sha256sum -c SHA256SUMS)`. Both executable files must be ELF AArch64, without a program interpreter. The loader is derived from the checked-in `src/exec/shim/bin/shim-aarch64`: the single role marker ending in `e` changes to `l`, exactly as upstream `loader_bytes` does, rather than building a separately drifting loader. Runtime checks its bytes against the embedded loader and requires an APK native-library directory under `/data/app`. Android does not execute a copy in writable application storage.
 
-The script records the intended inputs; bit-identical reproduction still requires repeating the same toolchain, build environment and paths (release profile includes debug information). Do not claim byte-for-byte reproducibility merely because a second build succeeds. The v10 binary and source archive are historical evidence, not the expected hashes of a cleaned build.
+The script records the intended inputs. The release profile retains debug information, but the build remaps the source checkout directory to `/usr/src/proot-next` to remove checkout-path dependence from the native executable and its provenance. Use the same pinned toolchain and locked dependency sources; a matching build on one Linux host is not proof of identical output across all build hosts. Record actual build paths in verification evidence rather than embedding them in the staged bundle. The v10 binary and source archive are historical evidence, not the expected hashes of a cleaned build.
 
 ## Workbench runtime contract
 
