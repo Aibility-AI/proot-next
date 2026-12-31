@@ -85,7 +85,7 @@ pub fn handle(ctx: &Ctx, regs: &mut Regs) -> Option<Answer> {
         INOTIFY_ADD_WATCH => rewrite_path_arg(ctx, fs, regs, 1, true),
         #[cfg(feature = "android-workbench")]
         SENDMSG if crate::android::private_bidi::workbench_mode() => {
-            crate::android::credentials::rewrite_self_credentials(ctx, regs)
+            crate::android::self_credentials::rewrite_self_credentials(ctx, regs)
         }
         _ => Ok(()),
     };

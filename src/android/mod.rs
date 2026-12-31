@@ -15,4 +15,6 @@ mod relay;
 #[cfg(feature = "android-workbench")]
 mod scope;
 #[cfg(feature = "android-workbench")]
+pub(crate) mod self_credentials;
+#[cfg(feature = "android-workbench")]
 mod socket;

@@ -1104,4 +1104,14 @@ mod tests {
         );
         assert_eq!(run(&p, AUDIT_ARCH_I386, 11), SECCOMP_RET_USER_NOTIF);
     }
+
+    #[cfg(feature = "android-workbench")]
+    #[test]
+    fn workbench_credentials_filter_traces_only_native_sendmsg() {
+        let filter = WORKBENCH_CREDENTIALS_FILTER;
+        assert_eq!(run(&filter, AUDIT_ARCH_AARCH64, 211), SECCOMP_RET_TRACE);
+        assert_eq!(run(&filter, AUDIT_ARCH_AARCH64, 198), SECCOMP_RET_ALLOW);
+        assert_eq!(run(&filter, AUDIT_ARCH_AARCH64, 277), SECCOMP_RET_ALLOW);
+        assert_eq!(run(&filter, AUDIT_ARCH_X86_64, 46), SECCOMP_RET_ALLOW);
+    }
 }
