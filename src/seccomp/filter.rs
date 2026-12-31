@@ -537,6 +537,48 @@ pub fn from_bytes(bytes: &[u8]) -> std::result::Result<Vec<SockFilter>, String> 
         .collect())
 }
 
+/// Added only after the bootstrap listener descriptor is handed to the
+/// parent and the child is seized. Initial sendmsg must run untraced.
+#[cfg(feature = "android-workbench")]
+pub const WORKBENCH_CREDENTIALS_FILTER: [SockFilter; 6] = [
+    SockFilter {
+        code: BPF_LD_W_ABS,
+        jt: 0,
+        jf: 0,
+        k: 4,
+    },
+    SockFilter {
+        code: BPF_JEQ_K,
+        jt: 0,
+        jf: 3,
+        k: 0xc00000b7,
+    },
+    SockFilter {
+        code: BPF_LD_W_ABS,
+        jt: 0,
+        jf: 0,
+        k: 0,
+    },
+    SockFilter {
+        code: BPF_JEQ_K,
+        jt: 0,
+        jf: 1,
+        k: 211,
+    },
+    SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_TRACE,
+    },
+    SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    },
+];
+
 /// Installs a caller-supplied program without a listener (stacks on ours).
 ///
 /// Must run in the child before `execve`.  Async-signal-safe.

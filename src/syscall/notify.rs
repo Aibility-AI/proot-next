@@ -2025,6 +2025,24 @@ fn do_link(r: &Req, olddirfd: i32, old: &[u8], newdirfd: i32, new: &[u8], flags:
     let host_flags = host_flags | other_flags(flags, known);
     let rc =
         check(unsafe { libc::syscall(libc::SYS_linkat, dfo, co.as_ptr(), dfn, cn.as_ptr(), host_flags) });
+    #[cfg(feature = "android-workbench")]
+    if matches!(rc, Err(libc::EACCES | libc::EPERM))
+        && crate::android::private_bidi::workbench_mode()
+        && flags == 0
+        && old == b"/tmp/.tX98-lock"
+        && new == b"/tmp/.X98-lock"
+        && r.ctx.procs.info(r.pid as i32).exe_guest.as_deref() == Some(b"/usr/bin/Xtigervnc")
+        && from
+            .as_ref()
+            .and_then(|f| f.mode_nofollow().ok())
+            .is_some_and(|m| m & libc::S_IFMT == libc::S_IFREG)
+    {
+        // Xorg writes the complete PID file, links it with no replacement,
+        // then unlinks the temporary name. Android disallows hard links.
+        // A same-directory atomic no-replace rename preserves this exact
+        // lock protocol; no other link operation is substituted.
+        return do_rename(r, olddirfd, old, newdirfd, new, libc::RENAME_NOREPLACE as i64);
+    }
     r.fs().flush_cache();
     Ok(Outcome::Value(rc))
 }

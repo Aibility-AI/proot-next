@@ -481,6 +481,8 @@ fn supervise(config: Config) -> Result<i32, String> {
         eprintln!("{warning}");
     }
     let signals = signals::hold(ctx.config.die_with_parent);
+    #[cfg(feature = "android-workbench")]
+    let credentials_filter = crate::android::private_bidi::workbench_mode();
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(format!("fork: {}", strerror(errno())));
@@ -537,6 +539,10 @@ fn supervise(config: Config) -> Result<i32, String> {
             }
             if go != GO && go != GO_SHELL {
                 exec_failed(sv[1], &exec_failure, go as i32, bwrap_mode);
+            }
+            #[cfg(feature = "android-workbench")]
+            if credentials_filter && filter::install_plain(&filter::WORKBENCH_CREDENTIALS_FILTER).is_err() {
+                libc::_exit(SECCOMP_REFUSED);
             }
             // A caller holds the command back until its own part of the set-up is done.
             if let Some(fd) = ctx.config.block_fd {
