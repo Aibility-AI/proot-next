@@ -140,6 +140,27 @@ fn supervise(config: Config) -> Result<i32, String> {
         return Err("no command given".into());
     }
     let inherited = inherited_fds();
+    #[cfg(feature = "android-workbench")]
+    if crate::android::private_bidi::strict() && !crate::android::private_bidi::scoped_mode() {
+        if !crate::android::private_bidi::enabled() || !inherited.is_empty() {
+            return Err("strict browser launch requires private transport and no inherited extra FDs".into());
+        }
+        for fd in 0..3 {
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut stat) } != 0
+                || !matches!(
+                    stat.st_mode & libc::S_IFMT,
+                    libc::S_IFREG | libc::S_IFIFO | libc::S_IFCHR
+                )
+            {
+                return Err("strict browser launch requires regular/pipe/character stdio".into());
+            }
+        }
+    }
+    #[cfg(feature = "android-workbench")]
+    if !crate::android::private_bidi::check_configuration() {
+        return Err("Invalid Workbench private network configuration".into());
+    }
     let mut config = config;
     let resolved = match resolve_command_in_path(&mut config) {
         Ok(resolved) => resolved,
@@ -202,6 +223,22 @@ fn supervise(config: Config) -> Result<i32, String> {
     } else {
         TRACE_SYSCALLS
     };
+    #[cfg(feature = "android-workbench")]
+    let mut workbench_trace = trace_list.to_vec();
+    #[cfg(feature = "android-workbench")]
+    if crate::android::private_bidi::enabled() {
+        if no_ptrace || trap_mode {
+            return Err("private BiDi requires ptrace and notifications".into());
+        }
+        notify_list.extend_from_slice(&[nr::SOCKET, nr::SOCKETPAIR, nr::BIND, nr::LISTEN, nr::GETPEERNAME]);
+        workbench_trace.retain(|n| *n != nr::BIND);
+        if crate::android::private_bidi::strict() {
+            notify_list.extend_from_slice(&[nr::CONNECT, nr::ACCEPT4, nr::PIDFD_GETFD, nr::GETSOCKOPT]);
+            workbench_trace.retain(|n| *n != nr::CONNECT);
+        }
+    }
+    #[cfg(feature = "android-workbench")]
+    let trace_list = workbench_trace.as_slice();
     if ctx.config.kernel_release.is_some() || ctx.config.hostname.is_some() {
         notify_list.push(nr::UNAME);
     }
@@ -218,6 +255,12 @@ fn supervise(config: Config) -> Result<i32, String> {
     let (native, compat) = (crate::abi::Abi::native(), crate::abi::Abi::compat());
     let (notify64, trace64) = (native.numbers_for(&notify_list), native.numbers_for(trace_list));
     let (notify32, trace32) = (compat.numbers_for(&notify_list), compat.numbers_for(trace_list));
+    #[cfg(feature = "android-workbench")]
+    let (notify32, trace32) = if crate::android::private_bidi::enabled() {
+        (Vec::new(), Vec::new())
+    } else {
+        (notify32, trace32)
+    };
     let ns_list: Vec<i64> = NAMESPACE_FLAG_SYSCALLS
         .iter()
         .copied()
@@ -232,6 +275,20 @@ fn supervise(config: Config) -> Result<i32, String> {
         native.numbers_for(REFUSED_SYSCALLS),
         compat.numbers_for(REFUSED_SYSCALLS),
     );
+    #[cfg(feature = "android-workbench")]
+    let (ns32, dumpable32, refused32) = if crate::android::private_bidi::enabled() {
+        (Vec::new(), Vec::new(), Vec::new())
+    } else {
+        (ns32, dumpable32, refused32)
+    };
+    #[cfg(feature = "android-workbench")]
+    let refused64 = {
+        let mut refused = refused64;
+        if crate::android::private_bidi::strict() {
+            refused.extend([426, 427]);
+        }
+        refused
+    };
     let program = if trap_mode {
         // Everything served goes through the stub, which makes a call again that a signal ended
         // before the supervisor had it, but for the calls whose child runs in the caller's memory
@@ -599,6 +656,11 @@ fn supervise(config: Config) -> Result<i32, String> {
     };
     signals::serve(signals, pid);
     let pool = notify::start(listener, ctx.clone());
+    #[cfg(feature = "android-workbench")]
+    if crate::android::private_bidi::workbench_mode() {
+        eprintln!("WORKBENCH_PROOT_EGRESS_CONFIG_OK");
+        eprintln!("WORKBENCH_PROOT_BIDI_CONFIG_OK");
+    }
     if unsafe { libc::write(sv[0], &go as *const u8 as *const _, 1) } != 1 {
         let mut st = 0;
         unsafe { libc::waitpid(pid, &mut st, libc::__WALL) };

@@ -279,7 +279,7 @@ impl<'a> Req<'a> {
 
     /// [`Req::check_writable`] for a name about to be made: where something has it already the
     /// answer is `EEXIST`, read-only or not.
-    pub(super) fn check_creatable(&self, resolved: &Resolved) -> Result<()> {
+    pub(crate) fn check_creatable(&self, resolved: &Resolved) -> Result<()> {
         self.check_writable(resolved).map_err(|e| {
             if resolved.mode_nofollow().is_ok() {
                 libc::EEXIST
@@ -499,6 +499,10 @@ fn deliver(r: &Req, answer: Answer) -> Option<Answer> {
 
 /// Routes a syscall number to its handler.
 fn dispatch(r: &Req, nr: i64) -> Result<Outcome> {
+    #[cfg(feature = "android-workbench")]
+    if let Some(outcome) = crate::android::private_bidi::dispatch(r, nr) {
+        return outcome;
+    }
     if let Some(o) = direct::shim_passthrough(r, nr) {
         return Ok(o);
     }

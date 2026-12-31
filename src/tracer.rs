@@ -135,13 +135,29 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                     }
                     if let Err(e) = regs.commit() {
                         note!(ctx, 1, "pid {pid}: setregs: {}", strerror(e));
+                        #[cfg(feature = "android-workbench")]
+                        if crate::android::private_bidi::strict() {
+                            unsafe {
+                                libc::kill(pid, libc::SIGKILL);
+                            }
+                            continue;
+                        }
                     }
                     match regs.moved() {
                         Some(m) => moved.insert(pid, m),
                         None => moved.remove(&pid),
                     };
                 }
-                Err(e) => note!(ctx, 1, "pid {pid}: getregs: {}", strerror(e)),
+                Err(e) => {
+                    note!(ctx, 1, "pid {pid}: getregs: {}", strerror(e));
+                    #[cfg(feature = "android-workbench")]
+                    if crate::android::private_bidi::strict() {
+                        unsafe {
+                            libc::kill(pid, libc::SIGKILL);
+                        }
+                        continue;
+                    }
+                }
             },
             libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK | libc::PTRACE_EVENT_CLONE => {
                 if let Ok(child) = ptrace::geteventmsg(pid) {
@@ -180,6 +196,13 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                         );
                         unsafe { libc::kill(pid, libc::SIGKILL) };
                     }
+                }
+                #[cfg(feature = "android-workbench")]
+                if !crate::android::private_bidi::exec_scope(ctx, pid) {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                    continue;
                 }
             }
             libc::PTRACE_EVENT_STOP => {
