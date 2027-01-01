@@ -50,7 +50,76 @@ pub(crate) fn local_enabled() -> bool {
     })
 }
 
-type Address = [u8; 6];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Address {
+    V4([u8; 4], u16),
+    V6([u8; 16], u16),
+}
+const LOOPBACK6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+const MAPPED_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1];
+impl Address {
+    fn family(self) -> i32 {
+        match self {
+            Self::V4(..) => libc::AF_INET,
+            Self::V6(..) => libc::AF_INET6,
+        }
+    }
+    fn port(self) -> u16 {
+        match self {
+            Self::V4(_, p) | Self::V6(_, p) => p,
+        }
+    }
+    fn with_port(self, p: u16) -> Self {
+        match self {
+            Self::V4(ip, _) => Self::V4(ip, p),
+            Self::V6(ip, _) => Self::V6(ip, p),
+        }
+    }
+    fn wildcard(family: i32, p: u16) -> Self {
+        if family == libc::AF_INET6 {
+            Self::V6([0; 16], p)
+        } else {
+            Self::V4([0; 4], p)
+        }
+    }
+    fn from_ipv4_bytes(a: [u8; 6]) -> Self {
+        Self::V4(a[..4].try_into().unwrap(), u16::from_be_bytes([a[4], a[5]]))
+    }
+    fn is_v4_loopback(self) -> bool {
+        matches!(self,Self::V4(ip,_) if ip==LOOPBACK) | matches!(self,Self::V6(ip,_) if ip==MAPPED_LOOPBACK)
+    }
+    fn is_loopback(self) -> bool {
+        self.is_v4_loopback() || matches!(self,Self::V6(ip,_) if ip==LOOPBACK6)
+    }
+    fn bindable(self) -> bool {
+        match self {
+            Self::V4(ip, _) => ip == LOOPBACK || ip == [0; 4],
+            Self::V6(ip, _) => ip == LOOPBACK6 || ip == [0; 16],
+        }
+    }
+    fn loopback_as(self, family: i32, p: u16) -> Self {
+        if family == libc::AF_INET {
+            Self::V4(LOOPBACK, p)
+        } else if self.is_v4_loopback() {
+            Self::V6(MAPPED_LOOPBACK, p)
+        } else {
+            Self::V6(LOOPBACK6, p)
+        }
+    }
+    fn accepts(self, dest: Self, v6_only: bool) -> bool {
+        match self {
+            Self::V4(..) => dest.is_v4_loopback(),
+            Self::V6(ip, _) => {
+                if dest.is_v4_loopback() {
+                    ip == [0; 16] && !v6_only
+                } else {
+                    dest.is_loopback() && (ip == [0; 16] || ip == LOOPBACK6)
+                }
+            }
+        }
+    }
+}
+
 const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
 const MAX_BACKLOG: usize = 64;
 const MAX_ACCEPT_WAITERS: usize = 32;
@@ -380,6 +449,8 @@ struct Record {
     state: Mutex<State>,
     changed: Condvar,
     reuse: AtomicBool,
+    family: i32,
+    v6_only: AtomicBool,
 }
 struct Registry {
     sockets: Mutex<HashMap<u64, Arc<Record>>>,
@@ -688,35 +759,44 @@ impl Registry {
     }
 }
 
-fn port(address: Address) -> u16 {
-    u16::from_be_bytes([address[4], address[5]])
-}
-
-fn address(ip: [u8; 4], port: u16) -> Address {
-    let bytes = port.to_be_bytes();
-    [ip[0], ip[1], ip[2], ip[3], bytes[0], bytes[1]]
-}
-
-fn read_address(r: &Req) -> Result<Address> {
-    if r.arg(2) != 16 {
+fn read_address(r: &Req, family: i32) -> Result<Address> {
+    let size = if family == libc::AF_INET6 { 28 } else { 16 };
+    if r.arg(2) != size {
         return Err(libc::EINVAL);
     }
-    let a = r.read(r.arg(1), 16)?;
-    if a[..2] != (libc::AF_INET as u16).to_ne_bytes() {
+    let a = r.read(r.arg(1), size as usize)?;
+    if a[..2] != (family as u16).to_ne_bytes() {
         return Err(libc::EAFNOSUPPORT);
     }
-    Ok([a[4], a[5], a[6], a[7], a[2], a[3]])
+    let p = u16::from_be_bytes([a[2], a[3]]);
+    if family == libc::AF_INET6 {
+        if a[4..8] != [0; 4] || a[24..28] != [0; 4] {
+            return Err(libc::EINVAL);
+        }
+        Ok(Address::V6(a[8..24].try_into().unwrap(), p))
+    } else {
+        Ok(Address::V4(a[4..8].try_into().unwrap(), p))
+    }
 }
 
 fn write_address(r: &Req, addr: Address) -> Result<()> {
-    let mut raw = [0u8; 16];
-    raw[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
-    raw[2..4].copy_from_slice(&addr[4..]);
-    raw[4..8].copy_from_slice(&addr[..4]);
+    let mut raw = [0u8; 28];
+    raw[..2].copy_from_slice(&(addr.family() as u16).to_ne_bytes());
+    raw[2..4].copy_from_slice(&addr.port().to_be_bytes());
+    let len = match addr {
+        Address::V4(ip, _) => {
+            raw[4..8].copy_from_slice(&ip);
+            16
+        }
+        Address::V6(ip, _) => {
+            raw[8..24].copy_from_slice(&ip);
+            28
+        }
+    };
     let room = u32::from_ne_bytes(r.read(r.arg(2), 4)?.try_into().map_err(|_| libc::EFAULT)?) as usize;
     r.valid()?;
-    r.write(r.arg(1), &raw[..room.min(16)])?;
-    r.write(r.arg(2), &16u32.to_ne_bytes())?;
+    r.write(r.arg(1), &raw[..room.min(len)])?;
+    r.write(r.arg(2), &(len as u32).to_ne_bytes())?;
     Ok(())
 }
 
@@ -724,12 +804,11 @@ fn bind_local(r: &Req, id: u64, record: &Record) -> Result<Outcome> {
     if !local_enabled() {
         return Err(libc::EOPNOTSUPP);
     }
-    let requested = read_address(r)?;
-    let ip: [u8; 4] = requested[..4].try_into().unwrap();
-    let p = port(requested);
+    let requested = read_address(r, record.family)?;
+    let p = requested.port();
     // Wildcard means the virtual namespace only. Neither DNS nor protected
     // low ports can become listeners. Never bind an Android INET socket.
-    if ip != LOOPBACK && ip != [0; 4] {
+    if !requested.bindable() {
         return Err(libc::EADDRNOTAVAIL);
     }
     if p != 0 && p < 1024 {
@@ -747,7 +826,7 @@ fn bind_local(r: &Req, id: u64, record: &Record) -> Result<Outcome> {
     };
     *state = State::Bound {
         peer,
-        address: address(ip, p),
+        address: requested.with_port(p),
     };
     reg.wake();
     Ok(Outcome::Value(Ok(0)))
@@ -772,7 +851,7 @@ fn listen_local(r: &Req, id: u64, record: &Record) -> Result<Outcome> {
         };
         *state = State::Bound {
             peer,
-            address: address([0; 4], p),
+            address: Address::wildcard(record.family, p),
         };
     }
     if !matches!(*state, State::Bound { .. }) {
@@ -793,14 +872,14 @@ fn listen_local(r: &Req, id: u64, record: &Record) -> Result<Outcome> {
 
 fn connect_local(r: &Req, id: u64, record: &Record, dest: Address) -> Result<Outcome> {
     let reg = registry()?;
-    if port(dest) < 1024 {
+    if dest.port() < 1024 {
         return Err(libc::EACCES);
     }
     let target = reg
         .ports
         .lock()
         .map_err(|_| libc::EIO)?
-        .get(&port(dest))
+        .get(&dest.port())
         .copied()
         .ok_or(libc::ECONNREFUSED)?;
     if target == id {
@@ -814,21 +893,24 @@ fn connect_local(r: &Req, id: u64, record: &Record, dest: Address) -> Result<Out
     let mut server_state = server.state.lock().map_err(|_| libc::EIO)?;
     let State::Listening {
         peer: signal,
+        address: bound,
         backlog,
         queue,
-        ..
     } = &mut *server_state
     else {
         return Err(libc::ECONNREFUSED);
     };
-    if dead_peer(signal) {
+    if !bound.accepts(dest, server.v6_only.load(Ordering::Acquire)) || dead_peer(signal) {
         return Err(libc::ECONNREFUSED);
     }
     if queue.len() >= *backlog {
         return Err(libc::EAGAIN);
     }
     r.valid()?;
-    let source = address(LOOPBACK, reg.reserve_port(id, 0)?);
+    let client_port = reg.reserve_port(id, 0)?;
+    let source = dest.loopback_as(record.family, client_port);
+    let accepted_source = dest.loopback_as(server.family, client_port);
+    let accepted_dest = dest.loopback_as(server.family, dest.port());
     let State::New { peer, filler } = std::mem::replace(&mut *client_state, State::Closed) else {
         unreachable!()
     };
@@ -854,8 +936,8 @@ fn connect_local(r: &Req, id: u64, record: &Record, dest: Address) -> Result<Out
     }
     queue.push_back(Incoming {
         endpoint: peer,
-        source,
-        destination: dest,
+        source: accepted_source,
+        destination: accepted_dest,
     });
     *client_state = State::LocalConnected {
         local: source,
@@ -919,6 +1001,8 @@ fn try_accept(r: &Req, id: u64, flags: i32, reg: &Registry) -> Result<Outcome> {
             }),
             changed: Condvar::new(),
             reuse: AtomicBool::new(false),
+            family: incoming.destination.family(),
+            v6_only: AtomicBool::new(record.v6_only.load(Ordering::Acquire)),
         }),
     );
     Ok(Outcome::Fd {
@@ -985,6 +1069,8 @@ fn make(r: &Req) -> Result<Outcome> {
             state: Mutex::new(State::New { peer, filler }),
             changed: Condvar::new(),
             reuse: AtomicBool::new(false),
+            family: r.arg(0) as i32,
+            v6_only: AtomicBool::new(false),
         }),
     );
     drop(sockets);
@@ -996,21 +1082,26 @@ fn make(r: &Req) -> Result<Outcome> {
 }
 
 fn connect(r: &Req, id: u64, fd: OwnedFd, record: Arc<Record>) -> Result<Outcome> {
-    if r.arg(2) != 16 {
+    let requested = read_address(r, record.family)?;
+    if requested.port() == 0 {
         return Err(libc::EINVAL);
     }
-    let address = r.read(r.arg(1), 16)?;
-    if address[..2] != (libc::AF_INET as u16).to_ne_bytes() {
-        return Err(libc::EAFNOSUPPORT);
+    if local_enabled() && requested.is_loopback() {
+        if record.family == libc::AF_INET6
+            && requested.is_v4_loopback()
+            && record.v6_only.load(Ordering::Acquire)
+        {
+            return Err(libc::ENETUNREACH);
+        }
+        return connect_local(r, id, &record, requested);
     }
-    let port = [address[2], address[3]];
-    if port == [0, 0] {
-        return Err(libc::EINVAL);
-    }
-    let destination = [address[4], address[5], address[6], address[7], port[0], port[1]];
-    if local_enabled() && destination[..4] == LOOPBACK {
-        return connect_local(r, id, &record, destination);
-    }
+    // IPv6 exists only in this private local namespace. No IPv6 connection
+    // can reach the Controller or Android, including mapped public addresses.
+    let Address::V4(ip, p) = requested else {
+        return Err(libc::EACCES);
+    };
+    let port = p.to_be_bytes();
+    let destination = [ip[0], ip[1], ip[2], ip[3], port[0], port[1]];
     if !registry()?.alive.load(Ordering::Acquire) {
         return Err(libc::EIO);
     }
@@ -1098,13 +1189,19 @@ fn clear_native_error(fd: &OwnedFd) -> Result<()> {
 fn get_option(r: &Req, fd: &OwnedFd, record: &Record) -> Result<Outcome> {
     let level = r.arg(1) as i32;
     let opt = r.arg(2) as i32;
-    if level != libc::SOL_SOCKET && !(dns_enabled() && level == libc::IPPROTO_TCP && opt == libc::TCP_NODELAY)
+    if level != libc::SOL_SOCKET
+        && !(dns_enabled() && level == libc::IPPROTO_TCP && opt == libc::TCP_NODELAY)
+        && !(local_enabled()
+            && record.family == libc::AF_INET6
+            && level == libc::IPPROTO_IPV6
+            && opt == libc::IPV6_V6ONLY)
     {
         return Err(libc::ENOPROTOOPT);
     }
     let mut state = record.state.lock().map_err(|_| libc::EIO)?;
     let value = match (level, opt) {
         (libc::IPPROTO_TCP, libc::TCP_NODELAY) => 1,
+        (libc::IPPROTO_IPV6, libc::IPV6_V6ONLY) => record.v6_only.load(Ordering::Acquire) as i32,
         (libc::SOL_SOCKET, libc::SO_KEEPALIVE) if dns_enabled() => 0,
         (libc::SOL_SOCKET, libc::SO_REUSEADDR) if local_enabled() => {
             record.reuse.load(Ordering::Acquire) as i32
@@ -1116,7 +1213,7 @@ fn get_option(r: &Req, fd: &OwnedFd, record: &Record) -> Result<Outcome> {
             State::Failed { error } => *error,
             _ => 0,
         },
-        (libc::SOL_SOCKET, libc::SO_DOMAIN) => libc::AF_INET,
+        (libc::SOL_SOCKET, libc::SO_DOMAIN) => record.family,
         (libc::SOL_SOCKET, libc::SO_TYPE) => libc::SOCK_STREAM,
         (libc::SOL_SOCKET, libc::SO_PROTOCOL) => libc::IPPROTO_TCP,
         _ => return Err(libc::ENOPROTOOPT),
@@ -1143,6 +1240,23 @@ fn set_option(r: &Req, record: &Record) -> Result<Outcome> {
     }
     let level = r.arg(1) as i32;
     let opt = r.arg(2) as i32;
+    if local_enabled()
+        && record.family == libc::AF_INET6
+        && level == libc::IPPROTO_IPV6
+        && opt == libc::IPV6_V6ONLY
+    {
+        if r.arg(4) < 4 {
+            return Err(libc::EINVAL);
+        }
+        let value = i32::from_ne_bytes(r.read(r.arg(3), 4)?.try_into().map_err(|_| libc::EFAULT)?);
+        let state = record.state.lock().map_err(|_| libc::EIO)?;
+        if !matches!(*state, State::New { .. }) {
+            return Err(libc::EINVAL);
+        }
+        r.valid()?;
+        record.v6_only.store(value != 0, Ordering::Release);
+        return Ok(Outcome::Value(Ok(0)));
+    }
     if local_enabled() && level == libc::SOL_SOCKET && opt == libc::SO_REUSEADDR {
         if r.arg(4) < 4 {
             return Err(libc::EINVAL);
@@ -1184,21 +1298,22 @@ fn get_name(r: &Req, record: &Record, remote: bool) -> Result<Outcome> {
             }
         }
         State::Bound { address, .. } | State::Listening { address, .. } if !remote => *address,
-        State::Connected { destination, .. } if remote => *destination,
+        State::Connected { destination, .. } if remote => Address::from_ipv4_bytes(*destination),
         _ if remote => return Err(libc::ENOTCONN),
-        _ => [0; 6],
+        _ => Address::wildcard(record.family, 0),
     };
     write_address(r, addr)?;
     Ok(Outcome::Value(Ok(0)))
 }
 
-/// Handles only opt-in unscoped IPv4 sockets; all other calls retain policy.
+/// Handles opt-in unscoped IPv4 and strictly guest-local IPv6 stream sockets.
 pub(crate) fn dispatch(r: &Req, nr: i64) -> Option<Result<Outcome>> {
     if !enabled() {
         return None;
     }
     if nr == SOCKET {
-        return (r.arg(0) as i32 == libc::AF_INET).then(|| make(r));
+        return (r.arg(0) as i32 == libc::AF_INET || (local_enabled() && r.arg(0) as i32 == libc::AF_INET6))
+            .then(|| make(r));
     }
     if !matches!(
         nr,
@@ -1229,6 +1344,22 @@ pub(crate) fn dispatch(r: &Req, nr: i64) -> Option<Result<Outcome>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_address_family_matrix() {
+        let v4 = Address::V4(LOOPBACK, 8000);
+        let v6 = Address::V6(LOOPBACK6, 8000);
+        let mapped = Address::V6(MAPPED_LOOPBACK, 8000);
+        let wild6 = Address::wildcard(libc::AF_INET6, 8000);
+        let wild4 = Address::wildcard(libc::AF_INET, 8000);
+        assert!(wild6.accepts(v4, false) && wild6.accepts(mapped, false) && wild6.accepts(v6, false));
+        assert!(!wild6.accepts(v4, true) && wild6.accepts(v6, true));
+        assert!(wild4.accepts(mapped, false) && !wild4.accepts(v6, false));
+        assert!(!v6.accepts(v4, false) && !Address::V6([2; 16], 8000).is_loopback());
+        assert_eq!(
+            v4.loopback_as(libc::AF_INET6, 49152),
+            Address::V6(MAPPED_LOOPBACK, 49152)
+        );
+    }
     #[test]
     fn gate_holds_poll_and_epoll_until_ack() {
         let (a, b, n) = pair_gate(libc::SOCK_NONBLOCK).unwrap();
@@ -1284,6 +1415,8 @@ mod tests {
             }),
             changed: Condvar::new(),
             reuse: AtomicBool::new(false),
+            family: libc::AF_INET,
+            v6_only: AtomicBool::new(false),
         });
         r.track(&guest, cookie(&guest).unwrap()).unwrap();
         r.sockets
