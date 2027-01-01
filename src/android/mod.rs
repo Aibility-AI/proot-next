@@ -18,3 +18,6 @@ mod scope;
 pub(crate) mod self_credentials;
 #[cfg(feature = "android-workbench")]
 mod socket;
+
+#[cfg(feature = "android-workbench")]
+pub(crate) mod transparent_tcp;

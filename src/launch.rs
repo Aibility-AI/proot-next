@@ -235,6 +235,9 @@ fn supervise(config: Config) -> Result<i32, String> {
         if crate::android::private_bidi::strict() {
             notify_list.extend_from_slice(&[nr::CONNECT, nr::ACCEPT4, nr::PIDFD_GETFD, nr::GETSOCKOPT]);
             workbench_trace.retain(|n| *n != nr::CONNECT);
+            if crate::android::transparent_tcp::enabled() {
+                notify_list.push(nr::SETSOCKOPT);
+            }
         }
     }
     #[cfg(feature = "android-workbench")]

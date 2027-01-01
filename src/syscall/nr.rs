@@ -15,6 +15,7 @@ pub const LISTEN: i64 = 50;
 pub const ACCEPT4: i64 = 288;
 pub const PIDFD_GETFD: i64 = 438;
 pub const GETSOCKOPT: i64 = 55;
+pub const SETSOCKOPT: i64 = 54;
 pub const GETPEERNAME: i64 = 52;
 pub const SOCKETPAIR: i64 = 53;
 pub const CONNECT: i64 = 42;

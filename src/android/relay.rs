@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 // A byte-only bridge means SCM_RIGHTS arriving on an external socket cannot
 // reach browser code. The tracee gets only locally connected Unix streams.
 // The accepted BiDi connection and managed SOCKS/desktop peers use this relay.
-struct Flow {
+pub(super) struct Flow {
     left: OwnedFd,
     right: OwnedFd,
     kind: BridgeKind,
@@ -21,7 +21,7 @@ struct Flow {
     last: std::time::Instant,
 }
 impl Flow {
-    fn new(left: OwnedFd, right: OwnedFd, kind: BridgeKind) -> Self {
+    pub(super) fn new(left: OwnedFd, right: OwnedFd, kind: BridgeKind) -> Self {
         Self {
             left,
             right,
@@ -35,7 +35,29 @@ impl Flow {
             last: std::time::Instant::now(),
         }
     }
-    fn pump(&mut self) -> bool {
+    pub(super) fn append_pollfds(&self, fds: &mut Vec<libc::pollfd>) {
+        let left = (if !self.lend && self.lr.len() < 65536 {
+            libc::POLLIN
+        } else {
+            0
+        }) | (if !self.rl.is_empty() { libc::POLLOUT } else { 0 });
+        let right = (if !self.rend && self.rl.len() < 65536 {
+            libc::POLLIN
+        } else {
+            0
+        }) | (if !self.lr.is_empty() { libc::POLLOUT } else { 0 });
+        fds.push(libc::pollfd {
+            fd: if left == 0 { -1 } else { self.left.as_raw_fd() },
+            events: left,
+            revents: 0,
+        });
+        fds.push(libc::pollfd {
+            fd: if right == 0 { -1 } else { self.right.as_raw_fd() },
+            events: right,
+            revents: 0,
+        });
+    }
+    pub(super) fn pump(&mut self) -> bool {
         fn forward(src: i32, dst: i32, buf: &mut Vec<u8>, end: &mut bool, closed: &mut bool) -> Result<bool> {
             let mut changed = false;
             if !*end && buf.len() < 65536 {

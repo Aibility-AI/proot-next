@@ -229,6 +229,8 @@ pub fn aarch64_to_x86_64(nr: i64) -> Option<i64> {
         #[cfg(feature = "android-workbench")]
         209 => GETSOCKOPT,
         #[cfg(feature = "android-workbench")]
+        208 => SETSOCKOPT,
+        #[cfg(feature = "android-workbench")]
         211 => SENDMSG,
         200 => BIND,
         203 => CONNECT,

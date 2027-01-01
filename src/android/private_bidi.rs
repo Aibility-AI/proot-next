@@ -143,6 +143,25 @@ fn name(r: &Req, path: &[u8], peer: bool) -> Result<Outcome> {
 /// None for a syscall outside this module's policy; otherwise the result of handling it.
 pub(crate) fn dispatch(r: &Req, nr: i64) -> Option<Result<Outcome>> {
     let path = socket_path()?;
+    if super::transparent_tcp::enabled()
+        && matches!(
+            nr,
+            SOCKET | CONNECT | GETSOCKOPT | SETSOCKOPT | BIND | LISTEN | GETSOCKNAME | GETPEERNAME
+        )
+    {
+        match scoped(r) {
+            Err(e) => return Some(Err(e)),
+            Ok(false) => {
+                if let Some(answer) = super::transparent_tcp::dispatch(r, nr) {
+                    return Some(answer);
+                }
+            }
+            Ok(true) => {}
+        }
+    }
+    if nr == SETSOCKOPT {
+        return Some(Ok(Outcome::Continue));
+    }
     if nr == GETSOCKOPT {
         return Some(
             if workbench_mode() && r.view().fake_root && r.arg(1) as i32 == libc::SOL_SOCKET {
