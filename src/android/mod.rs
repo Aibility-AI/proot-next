@@ -1,9 +1,10 @@
 //! Android-specific compatibility code.
 
+#[cfg(feature = "android-workbench")]
+mod browser_local_proxy;
 pub(crate) mod compatibility;
 #[cfg(feature = "android-workbench")]
 mod config;
-mod browser_local_proxy;
 #[cfg(feature = "android-workbench")]
 pub(crate) mod credentials;
 pub(crate) mod loader;

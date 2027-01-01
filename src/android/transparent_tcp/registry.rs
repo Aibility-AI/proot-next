@@ -10,7 +10,7 @@ use crate::sys::{self, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{
-    Arc, Condvar, Mutex, OnceLock,
+    Arc, Condvar, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -58,15 +58,59 @@ pub(super) struct Record {
     pub(super) family: i32,
     pub(super) v6_only: AtomicBool,
 }
+// A configured numeric port is a one-use approval, not a reusable namespace
+// capability. Bind at the first successful listen and retain the identity
+// even after the listener disappears. Weak avoids extending its lifetime.
+pub(super) struct BrowserApproval {
+    port: Option<u16>,
+    listener: OnceLock<(u64, Weak<Record>)>,
+}
+impl BrowserApproval {
+    pub(super) fn new(port: Option<u16>) -> Self {
+        Self {
+            port,
+            listener: OnceLock::new(),
+        }
+    }
+    pub(super) fn claim(&self, port: u16, id: u64, record: &Arc<Record>) {
+        if self.port == Some(port) {
+            let _ = self.listener.set((id, Arc::downgrade(record)));
+        }
+    }
+    pub(super) fn target(&self, port: u16) -> Result<(u64, Arc<Record>)> {
+        if self.port != Some(port) {
+            return Err(libc::EACCES);
+        }
+        let (id, record) = self.listener.get().ok_or(libc::ECONNREFUSED)?;
+        Ok((*id, record.upgrade().ok_or(libc::ECONNREFUSED)?))
+    }
+}
 pub(super) struct Registry {
     pub(super) sockets: Mutex<HashMap<u64, Arc<Record>>>,
     wake: OwnedFd,
     lifetime: OwnedFd,
     pub(super) ports: Mutex<HashMap<u16, u64>>,
     pub(super) accepts: Mutex<Vec<WaitingAccept>>,
+    pub(super) browser_approval: BrowserApproval,
     pub(super) alive: AtomicBool,
 }
 impl Registry {
+    #[cfg(test)]
+    pub(super) fn fixture(port: Option<u16>) -> Self {
+        let wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        let lifetime = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        assert!(wake >= 0 && lifetime >= 0);
+        Self {
+            sockets: Mutex::new(HashMap::new()),
+            wake: unsafe { OwnedFd::from_raw_fd(wake) },
+            lifetime: unsafe { OwnedFd::from_raw_fd(lifetime) },
+            ports: Mutex::new(HashMap::new()),
+            accepts: Mutex::new(Vec::new()),
+            browser_approval: BrowserApproval::new(port),
+            alive: AtomicBool::new(true),
+        }
+    }
+
     pub(super) fn wake(&self) {
         let one = 1u64;
         unsafe {
@@ -126,6 +170,7 @@ pub(super) fn registry() -> Result<&'static Arc<Registry>> {
                 lifetime: unsafe { OwnedFd::from_raw_fd(ep) },
                 ports: Mutex::new(HashMap::new()),
                 accepts: Mutex::new(Vec::new()),
+                browser_approval: BrowserApproval::new(crate::android::config::approved_browser_port()),
                 alive: AtomicBool::new(true),
             });
             r.live_ids().ok()?;

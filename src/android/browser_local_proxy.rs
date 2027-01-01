@@ -1,7 +1,7 @@
 //! Bounded SOCKS5 negotiation for the explicitly approved guest-local port.
 //! Browser-side authentication remains no-auth on the private UID-bound
 //! socket. Normal destinations continue through the original Controller.
-use super::transparent_tcp::open_browser_local;
+use super::transparent_tcp::{BrowserLocalLease, open_browser_local};
 use crate::sys;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
@@ -36,6 +36,7 @@ pub(super) struct BrowserRoute {
     port: u16,
     reject: u8,
     expires: Instant,
+    pub(super) local_lease: Option<BrowserLocalLease>,
 }
 
 fn approved_request(q: &[u8], approved: u16) -> bool {
@@ -58,6 +59,7 @@ impl BrowserRoute {
             port,
             reject: 1,
             expires: Instant::now() + Duration::from_secs(12),
+            local_lease: None,
         }
     }
     pub(super) fn pollfd(&self, left: &OwnedFd, right: &OwnedFd) -> libc::pollfd {
@@ -201,8 +203,9 @@ impl BrowserRoute {
                     }
                     if approved_request(&self.buf, self.port) {
                         match open_browser_local(self.port) {
-                            Ok(endpoint) => {
+                            Ok((endpoint, lease)) => {
                                 *right = endpoint;
+                                self.local_lease = Some(lease);
                                 self.phase = Phase::LocalReply;
                             }
                             Err(e) => {
@@ -242,6 +245,9 @@ impl BrowserRoute {
                     return Ok(Progress::Ready);
                 }
                 Phase::LocalReply => {
+                    if !self.local_lease.as_ref().is_some_and(BrowserLocalLease::live) {
+                        return Ok(Progress::Close);
+                    }
                     if !self.send(left, &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])? {
                         return Ok(Progress::Pending);
                     }

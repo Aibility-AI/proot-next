@@ -10,7 +10,7 @@ use crate::syscall::notify::{DeferredReq, Outcome, Req};
 use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::{
-    Arc, Condvar, Mutex,
+    Arc, Condvar, Mutex, Weak,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -61,7 +61,7 @@ pub(super) fn bind_local(r: &Req, id: u64, record: &Record) -> Result<Outcome> {
     Ok(Outcome::Value(Ok(0)))
 }
 
-pub(super) fn listen_local(r: &Req, id: u64, record: &Record) -> Result<Outcome> {
+pub(super) fn listen_local(r: &Req, id: u64, record: &Arc<Record>) -> Result<Outcome> {
     if !local_enabled() {
         return Err(libc::EOPNOTSUPP);
     }
@@ -83,20 +83,43 @@ pub(super) fn listen_local(r: &Req, id: u64, record: &Record) -> Result<Outcome>
             address: Address::wildcard(record.family, p),
         };
     }
-    if !matches!(*state, State::Bound { .. }) {
+    publish_listener(reg, id, record, &mut state, backlog)?;
+    reg.wake();
+    Ok(Outcome::Value(Ok(0)))
+}
+
+pub(super) fn publish_listener(
+    reg: &Registry,
+    id: u64,
+    record: &Arc<Record>,
+    state: &mut State,
+    backlog: usize,
+) -> Result<()> {
+    let State::Bound { address, peer } = &*state else {
         return Err(libc::EINVAL);
+    };
+    let owner = reg
+        .ports
+        .lock()
+        .map_err(|_| libc::EIO)?
+        .get(&address.port())
+        .copied();
+    if owner != Some(id) || dead_peer(peer) || !reg.live_ids()?.contains(&id) {
+        return Err(libc::EBADF);
     }
-    let State::Bound { peer, address } = std::mem::replace(&mut *state, State::Closed) else {
+    let State::Bound { peer, address } = std::mem::replace(state, State::Closed) else {
         unreachable!()
     };
+    // Claim while the listener state is held, before publication to any
+    // browser request. An earlier bind alone is not authorization.
+    reg.browser_approval.claim(address.port(), id, record);
     *state = State::Listening {
         peer,
         address,
         backlog,
         queue: VecDeque::new(),
     };
-    reg.wake();
-    Ok(Outcome::Value(Ok(0)))
+    Ok(())
 }
 
 pub(super) fn connect_local(r: &Req, id: u64, record: &Record, dest: Address) -> Result<Outcome> {
@@ -176,25 +199,52 @@ pub(super) fn connect_local(r: &Req, id: u64, record: &Record, dest: Address) ->
     Ok(Outcome::Value(Ok(0)))
 }
 
-/// Open a byte-only browser stream to the explicitly approved virtual port.
-/// No actual INET socket or Android localhost lookup occurs.
-pub(in crate::android) fn open_browser_local(port: u16) -> Result<OwnedFd> {
-    if crate::android::config::approved_browser_port() != Some(port) {
-        return Err(libc::EACCES);
+/// Browser-local streams are revoked when the approved listening socket
+/// closes. The lease does not hold any guest descriptor.
+pub(in crate::android) struct BrowserLocalLease(Weak<Record>);
+impl BrowserLocalLease {
+    pub(in crate::android) fn live(&self) -> bool {
+        let Some(record) = self.0.upgrade() else {
+            return false;
+        };
+        let Ok(state) = record.state.lock() else {
+            return false;
+        };
+        let State::Listening { peer, .. } = &*state else {
+            return false;
+        };
+        let mut pollfd = libc::pollfd {
+            fd: peer.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        let n = unsafe { libc::poll(&mut pollfd, 1, 0) };
+        n >= 0 && pollfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0
     }
-    let reg = registry()?;
+}
+
+/// Open a byte-only browser stream to the first approved virtual listener.
+/// No actual INET socket or Android localhost lookup occurs.
+pub(in crate::android) fn open_browser_local(port: u16) -> Result<(OwnedFd, BrowserLocalLease)> {
+    open_browser_local_on(registry()?, port)
+}
+
+pub(super) fn open_browser_local_on(reg: &Registry, port: u16) -> Result<(OwnedFd, BrowserLocalLease)> {
     if !reg.alive.load(Ordering::Acquire) {
         return Err(libc::EIO);
     }
     let dest = Address::V4([127, 0, 0, 1], port);
-    let target = reg
-        .ports
-        .lock()
-        .map_err(|_| libc::EIO)?
-        .get(&port)
-        .copied()
-        .ok_or(libc::ECONNREFUSED)?;
-    let server = reg.get(target).ok_or(libc::ECONNREFUSED)?;
+    let (target, server) = reg.browser_approval.target(port)?;
+    // Confirm identity and current namespace ownership. Never retarget the
+    // approval if the numerical port is subsequently reused.
+    let owner = reg.ports.lock().map_err(|_| libc::EIO)?.get(&port).copied();
+    if owner != Some(target)
+        || !reg
+            .get(target)
+            .is_some_and(|current| Arc::ptr_eq(&server, &current))
+    {
+        return Err(libc::ECONNREFUSED);
+    }
     let mut server_state = server.state.lock().map_err(|_| libc::EIO)?;
     let State::Listening {
         peer: signal,
@@ -205,7 +255,10 @@ pub(in crate::android) fn open_browser_local(port: u16) -> Result<OwnedFd> {
     else {
         return Err(libc::ECONNREFUSED);
     };
-    if !bound.accepts(dest, server.v6_only.load(Ordering::Acquire)) || dead_peer(signal) {
+    if !bound.accepts(dest, server.v6_only.load(Ordering::Acquire))
+        || dead_peer(signal)
+        || !reg.live_ids()?.contains(&target)
+    {
         return Err(libc::ECONNREFUSED);
     }
     if queue.len() >= *backlog {
@@ -261,7 +314,7 @@ pub(in crate::android) fn open_browser_local(port: u16) -> Result<OwnedFd> {
     );
     drop(sockets);
     reg.wake();
-    Ok(client)
+    Ok((client, BrowserLocalLease(Arc::downgrade(&server))))
 }
 
 pub(super) fn try_accept(r: &Req, id: u64, flags: i32, reg: &Registry) -> Result<Outcome> {

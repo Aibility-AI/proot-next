@@ -2,6 +2,7 @@
 
 use super::browser_local_proxy::{BrowserRoute, Progress};
 use super::socket::nonblock;
+use super::transparent_tcp::BrowserLocalLease;
 use crate::sys::{self, Result};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::OnceLock;
@@ -21,6 +22,7 @@ pub(super) struct Flow {
     rw_closed: bool,
     last: std::time::Instant,
     browser_route: Option<BrowserRoute>,
+    local_lease: Option<BrowserLocalLease>,
 }
 impl Flow {
     pub(super) fn new(left: OwnedFd, right: OwnedFd, kind: BridgeKind) -> Self {
@@ -36,6 +38,7 @@ impl Flow {
             rw_closed: false,
             last: std::time::Instant::now(),
             browser_route: None,
+            local_lease: None,
         }
     }
     pub(super) fn append_pollfds(&self, fds: &mut Vec<libc::pollfd>) {
@@ -70,10 +73,15 @@ impl Flow {
                 Progress::Pending => return true,
                 Progress::Close => return false,
                 Progress::Ready => {
+                    self.local_lease = route.local_lease.take();
                     self.browser_route = None;
                     self.last = std::time::Instant::now();
                 }
             }
+        }
+        // Revoke established streams as well as new opens.
+        if self.local_lease.as_ref().is_some_and(|lease| !lease.live()) {
+            return false;
         }
         fn forward(src: i32, dst: i32, buf: &mut Vec<u8>, end: &mut bool, closed: &mut bool) -> Result<bool> {
             let mut changed = false;

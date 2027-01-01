@@ -219,3 +219,131 @@ fn refusal_has_correct_errno() {
     assert_eq!(socks_error(5), libc::ECONNREFUSED);
     assert_eq!(socks_error(2), libc::EACCES);
 }
+
+// Use real Unix socketpairs and epoll lifetime tracking, with no global
+// configuration or reactor scheduling dependency.
+fn bound_listener(r: &Registry, port: u16) -> (OwnedFd, u64, Arc<Record>) {
+    let (guest, peer, _) = pair_gate(libc::SOCK_NONBLOCK).unwrap();
+    let id = cookie(&guest).unwrap();
+    r.track(&guest, id).unwrap();
+    r.reserve_port(id, port).unwrap();
+    let record = Arc::new(Record {
+        state: Mutex::new(State::Bound {
+            peer,
+            address: Address::V4(LOOPBACK, port),
+        }),
+        changed: Condvar::new(),
+        reuse: AtomicBool::new(false),
+        family: libc::AF_INET,
+        v6_only: AtomicBool::new(false),
+    });
+    r.sockets.lock().unwrap().insert(id, record.clone());
+    (guest, id, record)
+}
+
+fn await_last_alias_close(r: &Registry, id: u64) {
+    // Other parallel native tests can fork briefly with inherited CLOEXEC
+    // descriptors. Wait for the kernel's actual last-reference retirement.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while r.live_ids().unwrap().contains(&id) {
+        assert!(Instant::now() < deadline, "listener alias did not close");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn become_listener(r: &Registry, id: u64, record: &Arc<Record>) {
+    super::local::publish_listener(r, id, record, &mut record.state.lock().unwrap(), 8).unwrap();
+}
+
+#[test]
+fn browser_approval_follows_first_listen_not_first_open() {
+    use super::local::open_browser_local_on;
+    let r = Registry::fixture(Some(8000));
+    let (initial, id, bound) = bound_listener(&r, 8000);
+    assert_eq!(open_browser_local_on(&r, 8000).err(), Some(libc::ECONNREFUSED));
+    // Closing a merely bound socket does not spend a listen approval.
+    drop(initial);
+    await_last_alias_close(&r, id);
+    let (first, id2, record) = bound_listener(&r, 8000);
+    assert_ne!(id, id2);
+    assert!(super::local::publish_listener(&r, id, &bound, &mut bound.state.lock().unwrap(), 8).is_err());
+    become_listener(&r, id2, &record);
+    // No browser opens until after the approved listener closes.
+    drop(first);
+    await_last_alias_close(&r, id2);
+    let (_replacement, next_id, next) = bound_listener(&r, 8000);
+    become_listener(&r, next_id, &next);
+    assert_eq!(open_browser_local_on(&r, 8000).err(), Some(libc::ECONNREFUSED));
+    assert_eq!(open_browser_local_on(&r, 8001).err(), Some(libc::EACCES));
+}
+
+#[test]
+fn browser_approval_survives_dup_and_revokes_all_streams_after_last_close() {
+    use super::local::open_browser_local_on;
+    let r = Registry::fixture(Some(8123));
+    let (first, id, record) = bound_listener(&r, 8123);
+    become_listener(&r, id, &record);
+    let alias = first.try_clone().unwrap();
+    let (_stream, lease) = open_browser_local_on(&r, 8123).unwrap();
+    assert!(lease.live());
+    drop(first);
+    assert!(lease.live());
+    let (_second, lease2) = open_browser_local_on(&r, 8123).unwrap();
+    assert!(lease2.live());
+    drop(alias);
+    await_last_alias_close(&r, id);
+    assert!(!lease.live() && !lease2.live());
+    assert_eq!(open_browser_local_on(&r, 8123).err(), Some(libc::ECONNREFUSED));
+    let (_replacement, new_id, new_record) = bound_listener(&r, 8123);
+    become_listener(&r, new_id, &new_record);
+    assert_eq!(open_browser_local_on(&r, 8123).err(), Some(libc::ECONNREFUSED));
+}
+
+#[test]
+fn browser_approval_does_not_latch_other_port_or_retarget_record() {
+    use super::local::open_browser_local_on;
+    let r = Registry::fixture(Some(8200));
+    let (_other, other_id, other_record) = bound_listener(&r, 8201);
+    become_listener(&r, other_id, &other_record);
+    assert_eq!(open_browser_local_on(&r, 8201).err(), Some(libc::EACCES));
+    let (_first, id, first) = bound_listener(&r, 8200);
+    become_listener(&r, id, &first);
+    let (_client, lease) = open_browser_local_on(&r, 8200).unwrap();
+    assert!(lease.live());
+    // Even artificial same-cookie metadata replacement must never rebind.
+    r.sockets.lock().unwrap().insert(id, other_record);
+    assert_eq!(open_browser_local_on(&r, 8200).err(), Some(libc::ECONNREFUSED));
+}
+
+#[test]
+fn browser_approval_racing_opens_cannot_follow_replacement() {
+    use super::local::open_browser_local_on;
+    let r = Arc::new(Registry::fixture(Some(8300)));
+    let (first, id, record) = bound_listener(&r, 8300);
+    become_listener(&r, id, &record);
+    let (_stream, lease) = open_browser_local_on(&r, 8300).unwrap();
+    drop(first);
+    await_last_alias_close(&r, id);
+    let barrier = Arc::new(std::sync::Barrier::new(5));
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let r = r.clone();
+            let barrier = barrier.clone();
+            scope.spawn(move || {
+                barrier.wait();
+                for _ in 0..100 {
+                    assert_eq!(open_browser_local_on(&r, 8300).err(), Some(libc::ECONNREFUSED));
+                }
+            });
+        }
+        barrier.wait();
+        let (_replacement, next_id, next) = bound_listener(&r, 8300);
+        become_listener(&r, next_id, &next);
+    });
+    assert!(!lease.live());
+    // A new runtime generation may explicitly approve the same port again.
+    let new_generation = Registry::fixture(Some(8300));
+    let (_next, id, record) = bound_listener(&new_generation, 8300);
+    become_listener(&new_generation, id, &record);
+    assert!(open_browser_local_on(&new_generation, 8300).is_ok());
+}
