@@ -379,8 +379,14 @@ pub fn plan_in(
     let mut identity = None;
     let (exec_path, mut new_argv): (Vec<u8>, Vec<Vec<u8>>) = match kind {
         FileKind::Elf64(info) | FileKind::Elf32(info) => match (info.interp, loader) {
-            (Some(interp), Some(loader)) => {
-                program::check(&translate(fs, pid, libc::AT_FDCWD, &interp, true)?.host)?;
+            (interp, Some(loader))
+                if interp.is_some()
+                    || (cfg!(feature = "android-compat")
+                        && guest_prog == b"/usr/sbin/ldconfig") =>
+            {
+                if let Some(interp) = interp {
+                    program::check(&translate(fs, pid, libc::AT_FDCWD, &interp, true)?.host)?;
+                }
                 let alias = loader_alias(loader.as_os_str().as_bytes(), exec_name(&user_path, &guest_prog))
                     .unwrap_or_else(|| loader.as_os_str().as_bytes().to_vec());
                 let mut v = vec![
