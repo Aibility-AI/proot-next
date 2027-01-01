@@ -36,6 +36,24 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
+fn dns_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        enabled() && std::env::var_os("WB_NEXT_TRANSPARENT_DNS").as_deref() == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+fn broker_command(destination: [u8; 6]) -> u8 {
+    if !dns_enabled() {
+        return 1;
+    }
+    if destination == [127, 0, 0, 53, 0, 53] {
+        0xf0
+    } else {
+        0xf1
+    }
+}
+
 fn cookie(fd: &OwnedFd) -> Result<u64> {
     let mut value = 0u64;
     let mut size = 8u32;
@@ -188,7 +206,7 @@ impl Handshake {
         if ucred.pid != expected {
             return Err(libc::EACCES);
         }
-        let mut request = [5, 1, 0, 1, 0, 0, 0, 0, 0, 0];
+        let mut request = [5, broker_command(destination), 0, 1, 0, 0, 0, 0, 0, 0];
         request[4..].copy_from_slice(&destination);
         Ok(Self {
             stream,
@@ -675,19 +693,23 @@ fn clear_native_error(fd: &OwnedFd) -> Result<()> {
 }
 
 fn get_option(r: &Req, fd: &OwnedFd, record: &Record) -> Result<Outcome> {
-    if r.arg(1) as i32 != libc::SOL_SOCKET {
+    let level = r.arg(1) as i32;
+    let opt = r.arg(2) as i32;
+    if level != libc::SOL_SOCKET && !(dns_enabled() && level == libc::IPPROTO_TCP && opt == libc::TCP_NODELAY)
+    {
         return Err(libc::ENOPROTOOPT);
     }
-    let opt = r.arg(2) as i32;
     let mut state = record.state.lock().map_err(|_| libc::EIO)?;
-    let value = match opt {
-        libc::SO_ERROR => match &*state {
+    let value = match (level, opt) {
+        (libc::IPPROTO_TCP, libc::TCP_NODELAY) => 1,
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE) if dns_enabled() => 0,
+        (libc::SOL_SOCKET, libc::SO_ERROR) => match &*state {
             State::Failed { error } => *error,
             _ => 0,
         },
-        libc::SO_DOMAIN => libc::AF_INET,
-        libc::SO_TYPE => libc::SOCK_STREAM,
-        libc::SO_PROTOCOL => libc::IPPROTO_TCP,
+        (libc::SOL_SOCKET, libc::SO_DOMAIN) => libc::AF_INET,
+        (libc::SOL_SOCKET, libc::SO_TYPE) => libc::SOCK_STREAM,
+        (libc::SOL_SOCKET, libc::SO_PROTOCOL) => libc::IPPROTO_TCP,
         _ => return Err(libc::ENOPROTOOPT),
     };
     let room = u32::from_ne_bytes(r.read(r.arg(4), 4)?.try_into().map_err(|_| libc::EFAULT)?) as usize;
@@ -695,7 +717,7 @@ fn get_option(r: &Req, fd: &OwnedFd, record: &Record) -> Result<Outcome> {
     r.valid()?;
     r.write(r.arg(3), &value.to_ne_bytes()[..n])?;
     r.write(r.arg(4), &(n as u32).to_ne_bytes())?;
-    if opt == libc::SO_ERROR && value != 0 {
+    if level == libc::SOL_SOCKET && opt == libc::SO_ERROR && value != 0 {
         // The discarded artificial send queue may set a Unix ECONNRESET.
         // Consume that private implementation error when the virtual one
         // is consumed, so a second SO_ERROR does not observe it.
@@ -704,6 +726,32 @@ fn get_option(r: &Req, fd: &OwnedFd, record: &Record) -> Result<Outcome> {
         registry()?.wake();
     }
     Ok(Outcome::Value(Ok(0)))
+}
+
+fn set_option(r: &Req) -> Result<Outcome> {
+    if !dns_enabled() {
+        return Err(libc::ENOPROTOOPT);
+    }
+    let level = r.arg(1) as i32;
+    let opt = r.arg(2) as i32;
+    if !matches!(
+        (level, opt),
+        (libc::IPPROTO_TCP, libc::TCP_NODELAY) | (libc::SOL_SOCKET, libc::SO_KEEPALIVE)
+    ) {
+        return Err(libc::ENOPROTOOPT);
+    }
+    if r.arg(4) < 4 {
+        return Err(libc::EINVAL);
+    }
+    let value = i32::from_ne_bytes(r.read(r.arg(3), 4)?.try_into().map_err(|_| libc::EFAULT)?);
+    // Real Controller sockets are always TCP_NODELAY and never keepalive.
+    // Permit only requests coinciding with these actual remote settings.
+    if (level == libc::IPPROTO_TCP && value != 0) || (level == libc::SOL_SOCKET && value == 0) {
+        r.valid()?;
+        Ok(Outcome::Value(Ok(0)))
+    } else {
+        Err(libc::ENOPROTOOPT)
+    }
 }
 
 fn get_name(r: &Req, record: &Record, remote: bool) -> Result<Outcome> {
@@ -751,7 +799,7 @@ pub(crate) fn dispatch(r: &Req, nr: i64) -> Option<Result<Outcome>> {
         GETSOCKOPT => get_option(r, &fd, &record),
         // Buffer resizing and local listeners are not
         // supported by this narrow experiment; do not pretend they worked.
-        SETSOCKOPT => Err(libc::ENOPROTOOPT),
+        SETSOCKOPT => set_option(r),
         BIND | LISTEN => Err(libc::EOPNOTSUPP),
         GETSOCKNAME => get_name(r, &record, false),
         GETPEERNAME => get_name(r, &record, true),
