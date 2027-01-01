@@ -18,6 +18,7 @@ mod tests;
 
 use self::address::{Address, read_address, write_address};
 use self::broker::Handshake;
+pub(in crate::android) use self::local::open_browser_local;
 use self::local::{accept_local, bind_local, connect_local, listen_local};
 use self::registry::{MAX_SOCKETS, REGISTRY, Record, State, registry};
 use self::stream::{clear_native_error, cookie, pair_gate};

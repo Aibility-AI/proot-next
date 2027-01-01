@@ -91,3 +91,17 @@ pub(super) fn x11_path() -> Option<std::ffi::OsString> {
 pub(super) fn broker_pid() -> Option<std::ffi::OsString> {
     std::env::var_os("WB_NEXT_BROKER_PID")
 }
+
+/// Session-scoped port approved by the Android control app. This is read
+/// in the supervisor (not a tracee's modifiable environment).
+pub(super) fn approved_browser_port() -> Option<u16> {
+    static PORT: OnceLock<Option<u16>> = OnceLock::new();
+    *PORT.get_or_init(|| {
+        if !strict() || !workbench_mode() || !super::transparent_tcp::local_enabled() {
+            return None;
+        }
+        let raw = std::env::var("WB_NEXT_BROWSER_LOCAL_PORT").ok()?;
+        let port = raw.parse::<u16>().ok()?;
+        (port >= 1024 && raw == port.to_string()).then_some(port)
+    })
+}

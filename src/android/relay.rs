@@ -1,5 +1,6 @@
 //! Bounded byte-only relay for private BiDi, SOCKS and desktop IPC.
 
+use super::browser_local_proxy::{BrowserRoute, Progress};
 use super::socket::nonblock;
 use crate::sys::{self, Result};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -19,6 +20,7 @@ pub(super) struct Flow {
     lw_closed: bool,
     rw_closed: bool,
     last: std::time::Instant,
+    browser_route: Option<BrowserRoute>,
 }
 impl Flow {
     pub(super) fn new(left: OwnedFd, right: OwnedFd, kind: BridgeKind) -> Self {
@@ -33,9 +35,14 @@ impl Flow {
             lw_closed: false,
             rw_closed: false,
             last: std::time::Instant::now(),
+            browser_route: None,
         }
     }
     pub(super) fn append_pollfds(&self, fds: &mut Vec<libc::pollfd>) {
+        if let Some(route) = &self.browser_route {
+            fds.push(route.pollfd(&self.left, &self.right));
+            return;
+        }
         let left = (if !self.lend && self.lr.len() < 65536 {
             libc::POLLIN
         } else {
@@ -58,6 +65,16 @@ impl Flow {
         });
     }
     pub(super) fn pump(&mut self) -> bool {
+        if let Some(route) = &mut self.browser_route {
+            match route.step(&self.left, &mut self.right) {
+                Progress::Pending => return true,
+                Progress::Close => return false,
+                Progress::Ready => {
+                    self.browser_route = None;
+                    self.last = std::time::Instant::now();
+                }
+            }
+        }
         fn forward(src: i32, dst: i32, buf: &mut Vec<u8>, end: &mut bool, closed: &mut bool) -> Result<bool> {
             let mut changed = false;
             if !*end && buf.len() < 65536 {
@@ -179,26 +196,7 @@ pub(super) fn bridge(a: OwnedFd, b: OwnedFd, kind: BridgeKind) -> Result<()> {
                             revents: 0,
                         }];
                         for f in &active {
-                            let left = (if !f.lend && f.lr.len() < 65536 {
-                                libc::POLLIN
-                            } else {
-                                0
-                            }) | (if !f.rl.is_empty() { libc::POLLOUT } else { 0 });
-                            let right = (if !f.rend && f.rl.len() < 65536 {
-                                libc::POLLIN
-                            } else {
-                                0
-                            }) | (if !f.lr.is_empty() { libc::POLLOUT } else { 0 });
-                            fds.push(libc::pollfd {
-                                fd: if left == 0 { -1 } else { f.left.as_raw_fd() },
-                                events: left,
-                                revents: 0,
-                            });
-                            fds.push(libc::pollfd {
-                                fd: if right == 0 { -1 } else { f.right.as_raw_fd() },
-                                events: right,
-                                revents: 0,
-                            });
+                            f.append_pollfds(&mut fds);
                         }
                         let timeout = if active.is_empty() { -1 } else { 1000 };
                         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
@@ -229,7 +227,13 @@ pub(super) fn bridge(a: OwnedFd, b: OwnedFd, kind: BridgeKind) -> Result<()> {
     {
         return Err(libc::EMFILE);
     }
-    if q.try_send(Flow::new(a, b, kind)).is_err() {
+    let mut flow = Flow::new(a, b, kind);
+    if kind == BridgeKind::Socks
+        && let Some(port) = super::config::approved_browser_port()
+    {
+        flow.browser_route = Some(BrowserRoute::new(port));
+    }
+    if q.try_send(flow).is_err() {
         counter.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         return Err(libc::EIO);
     }

@@ -8,7 +8,7 @@ use crate::android::socket::duplicate;
 use crate::sys::{self, Result};
 use crate::syscall::notify::{DeferredReq, Outcome, Req};
 use std::collections::VecDeque;
-use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -174,6 +174,94 @@ pub(super) fn connect_local(r: &Req, id: u64, record: &Record, dest: Address) ->
     };
     reg.wake();
     Ok(Outcome::Value(Ok(0)))
+}
+
+/// Open a byte-only browser stream to the explicitly approved virtual port.
+/// No actual INET socket or Android localhost lookup occurs.
+pub(in crate::android) fn open_browser_local(port: u16) -> Result<OwnedFd> {
+    if crate::android::config::approved_browser_port() != Some(port) {
+        return Err(libc::EACCES);
+    }
+    let reg = registry()?;
+    if !reg.alive.load(Ordering::Acquire) {
+        return Err(libc::EIO);
+    }
+    let dest = Address::V4([127, 0, 0, 1], port);
+    let target = reg
+        .ports
+        .lock()
+        .map_err(|_| libc::EIO)?
+        .get(&port)
+        .copied()
+        .ok_or(libc::ECONNREFUSED)?;
+    let server = reg.get(target).ok_or(libc::ECONNREFUSED)?;
+    let mut server_state = server.state.lock().map_err(|_| libc::EIO)?;
+    let State::Listening {
+        peer: signal,
+        address: bound,
+        backlog,
+        queue,
+    } = &mut *server_state
+    else {
+        return Err(libc::ECONNREFUSED);
+    };
+    if !bound.accepts(dest, server.v6_only.load(Ordering::Acquire)) || dead_peer(signal) {
+        return Err(libc::ECONNREFUSED);
+    }
+    if queue.len() >= *backlog {
+        return Err(libc::EAGAIN);
+    }
+    let mut sockets = reg.sockets.lock().map_err(|_| libc::EIO)?;
+    if sockets.len() >= MAX_SOCKETS {
+        return Err(libc::EMFILE);
+    }
+    let mut raw = [0i32; 2];
+    sys::check(unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+            raw.as_mut_ptr(),
+        )
+    } as i64)?;
+    let client = unsafe { OwnedFd::from_raw_fd(raw[0]) };
+    let endpoint = unsafe { OwnedFd::from_raw_fd(raw[1]) };
+    let id = cookie(&client)?;
+    reg.track(&client, id)?;
+    let source_port = reg.reserve_port(id, 0)?;
+    let n = unsafe {
+        libc::send(
+            signal.as_raw_fd(),
+            [1u8].as_ptr().cast(),
+            1,
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        )
+    };
+    if n != 1 {
+        reg.release_port(id);
+        return Err(libc::ECONNREFUSED);
+    }
+    queue.push_back(Incoming {
+        endpoint,
+        source: dest.loopback_as(server.family, source_port),
+        destination: dest.loopback_as(server.family, port),
+    });
+    sockets.insert(
+        id,
+        Arc::new(Record {
+            state: Mutex::new(State::LocalConnected {
+                local: Address::V4([127, 0, 0, 1], source_port),
+                remote: dest,
+            }),
+            changed: Condvar::new(),
+            reuse: AtomicBool::new(false),
+            family: libc::AF_INET,
+            v6_only: AtomicBool::new(false),
+        }),
+    );
+    drop(sockets);
+    reg.wake();
+    Ok(client)
 }
 
 pub(super) fn try_accept(r: &Req, id: u64, flags: i32, reg: &Registry) -> Result<Outcome> {
