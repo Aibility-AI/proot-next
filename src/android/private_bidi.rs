@@ -146,7 +146,16 @@ pub(crate) fn dispatch(r: &Req, nr: i64) -> Option<Result<Outcome>> {
     if super::transparent_tcp::enabled()
         && matches!(
             nr,
-            SOCKET | CONNECT | GETSOCKOPT | SETSOCKOPT | BIND | LISTEN | GETSOCKNAME | GETPEERNAME
+            SOCKET
+                | CONNECT
+                | GETSOCKOPT
+                | SETSOCKOPT
+                | BIND
+                | LISTEN
+                | GETSOCKNAME
+                | GETPEERNAME
+                | ACCEPT
+                | ACCEPT4
         )
     {
         match scoped(r) {
@@ -177,7 +186,16 @@ pub(crate) fn dispatch(r: &Req, nr: i64) -> Option<Result<Outcome>> {
     }
     if !matches!(
         nr,
-        SOCKET | SOCKETPAIR | BIND | LISTEN | CONNECT | GETSOCKNAME | GETPEERNAME | ACCEPT4 | PIDFD_GETFD
+        SOCKET
+            | SOCKETPAIR
+            | BIND
+            | LISTEN
+            | CONNECT
+            | GETSOCKNAME
+            | GETPEERNAME
+            | ACCEPT
+            | ACCEPT4
+            | PIDFD_GETFD
     ) {
         return None;
     }
@@ -186,7 +204,7 @@ pub(crate) fn dispatch(r: &Req, nr: i64) -> Option<Result<Outcome>> {
             Err(e) => return Some(Err(e)),
             Ok(false) => {
                 return match nr {
-                    SOCKET | SOCKETPAIR | LISTEN | GETPEERNAME | ACCEPT4 | PIDFD_GETFD => {
+                    SOCKET | SOCKETPAIR | LISTEN | GETPEERNAME | ACCEPT | ACCEPT4 | PIDFD_GETFD => {
                         Some(Ok(Outcome::Continue))
                     }
                     BIND | CONNECT => Some(unscoped_sockaddr(r, nr == CONNECT)),
@@ -212,19 +230,19 @@ pub(crate) fn dispatch(r: &Req, nr: i64) -> Option<Result<Outcome>> {
         BIND => bind(r, path),
         LISTEN => listen(r, path),
         CONNECT if strict() => broker_connect(r, path),
-        ACCEPT4 if strict() => private_accept(r, path),
+        ACCEPT | ACCEPT4 if strict() => private_accept(r, path, nr == ACCEPT4),
         PIDFD_GETFD if strict() => Err(libc::EPERM),
         GETSOCKNAME => name(r, path, false),
         GETPEERNAME => name(r, path, true),
         _ => return None,
     })
 }
-fn private_accept(r: &Req, path: &[u8]) -> Result<Outcome> {
+fn private_accept(r: &Req, path: &[u8], has_flags: bool) -> Result<Outcome> {
     let listener = duplicate(r)?;
     if !is_private(&local_name(&listener)?, path) {
         return Err(libc::EACCES);
     }
-    let flags = r.arg(3) as i32;
+    let flags = if has_flags { r.arg(3) as i32 } else { 0 };
     if flags & !(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) != 0 {
         return Err(libc::EINVAL);
     }

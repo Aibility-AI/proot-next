@@ -12,6 +12,7 @@ pub const ACCESS: i64 = 21;
 pub const GETPID: i64 = 39;
 pub const SOCKET: i64 = 41;
 pub const LISTEN: i64 = 50;
+pub const ACCEPT: i64 = 43;
 pub const ACCEPT4: i64 = 288;
 pub const PIDFD_GETFD: i64 = 438;
 pub const GETSOCKOPT: i64 = 55;

@@ -217,6 +217,8 @@ pub fn aarch64_to_x86_64(nr: i64) -> Option<i64> {
         #[cfg(feature = "android-workbench")]
         242 => ACCEPT4,
         #[cfg(feature = "android-workbench")]
+        202 => ACCEPT,
+        #[cfg(feature = "android-workbench")]
         438 => PIDFD_GETFD,
         #[cfg(feature = "android-workbench")]
         198 => SOCKET,

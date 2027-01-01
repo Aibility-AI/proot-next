@@ -11,9 +11,9 @@ use super::config::{broker_pid, socks_path, strict, workbench_mode};
 use super::relay::{BridgeKind, Flow};
 use super::socket::{duplicate, new_stream, nonblock, peer, unix_address, valid_kind};
 use crate::sys::{self, Result};
-use crate::syscall::notify::{Outcome, Req};
+use crate::syscall::notify::{DeferredReq, Outcome, Req};
 use crate::syscall::nr::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::{
@@ -41,6 +41,30 @@ fn dns_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         enabled() && std::env::var_os("WB_NEXT_TRANSPARENT_DNS").as_deref() == Some(std::ffi::OsStr::new("1"))
     })
+}
+
+pub(crate) fn local_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        dns_enabled() && std::env::var_os("WB_NEXT_LOCAL_TCP").as_deref() == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+type Address = [u8; 6];
+const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+const MAX_BACKLOG: usize = 64;
+const MAX_ACCEPT_WAITERS: usize = 32;
+
+struct Incoming {
+    endpoint: OwnedFd,
+    source: Address,
+    destination: Address,
+}
+
+struct WaitingAccept {
+    request: DeferredReq,
+    listener: u64,
+    flags: i32,
 }
 
 fn broker_command(destination: [u8; 6]) -> u8 {
@@ -323,6 +347,20 @@ enum State {
         peer: OwnedFd,
         filler: usize,
     },
+    Bound {
+        peer: OwnedFd,
+        address: Address,
+    },
+    Listening {
+        peer: OwnedFd,
+        address: Address,
+        backlog: usize,
+        queue: VecDeque<Incoming>,
+    },
+    LocalConnected {
+        local: Address,
+        remote: Address,
+    },
     Pending {
         peer: OwnedFd,
         filler: usize,
@@ -341,11 +379,14 @@ enum State {
 struct Record {
     state: Mutex<State>,
     changed: Condvar,
+    reuse: AtomicBool,
 }
 struct Registry {
     sockets: Mutex<HashMap<u64, Arc<Record>>>,
     wake: OwnedFd,
     lifetime: OwnedFd,
+    ports: Mutex<HashMap<u16, u64>>,
+    accepts: Mutex<Vec<WaitingAccept>>,
     alive: AtomicBool,
 }
 impl Registry {
@@ -406,6 +447,8 @@ fn registry() -> Result<&'static Arc<Registry>> {
                 sockets: Mutex::new(HashMap::new()),
                 wake,
                 lifetime: unsafe { OwnedFd::from_raw_fd(ep) },
+                ports: Mutex::new(HashMap::new()),
+                accepts: Mutex::new(Vec::new()),
                 alive: AtomicBool::new(true),
             });
             r.live_ids().ok()?;
@@ -477,6 +520,41 @@ fn reactor(r: Arc<Registry>) {
                         State::New { peer, filler }
                     }
                 }
+                State::Bound { peer, address } => {
+                    if dead_peer(&peer) {
+                        State::Closed
+                    } else {
+                        fds.push(libc::pollfd {
+                            fd: peer.as_raw_fd(),
+                            events: 0,
+                            revents: 0,
+                        });
+                        State::Bound { peer, address }
+                    }
+                }
+                State::Listening {
+                    peer,
+                    address,
+                    backlog,
+                    queue,
+                } => {
+                    if dead_peer(&peer) {
+                        State::Closed
+                    } else {
+                        fds.push(libc::pollfd {
+                            fd: peer.as_raw_fd(),
+                            events: 0,
+                            revents: 0,
+                        });
+                        State::Listening {
+                            peer,
+                            address,
+                            backlog,
+                            queue,
+                        }
+                    }
+                }
+                State::LocalConnected { local, remote } => State::LocalConnected { local, remote },
                 State::Pending {
                     peer,
                     filler,
@@ -534,7 +612,10 @@ fn reactor(r: Arc<Registry>) {
                 State::Failed { error } => State::Failed { error },
                 State::Closed => State::Closed,
             };
-            let terminal = matches!(next, State::Closed | State::Failed { .. });
+            let terminal = matches!(
+                next,
+                State::Closed | State::Failed { .. } | State::LocalConnected { .. }
+            );
             *state = next;
             drop(state);
             if terminal {
@@ -547,8 +628,23 @@ fn reactor(r: Arc<Registry>) {
                 }
                 if !live_ids.as_ref().unwrap().contains(&id) {
                     r.sockets.lock().unwrap().remove(&id);
+                    r.release_port(id);
                 }
             }
+        }
+        if local_enabled() {
+            let mut accepts = r.accepts.lock().unwrap();
+            accepts.retain(|a| {
+                !a.request.try_serve(|req| {
+                    let result = try_accept(req, a.listener, a.flags, &r);
+                    if matches!(result, Err(libc::EAGAIN)) {
+                        None
+                    } else {
+                        Some(result)
+                    }
+                })
+            });
+            pending |= !accepts.is_empty();
         }
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, if pending { 250 } else { 1000 }) };
         if n < 0 && sys::errno() != libc::EINTR {
@@ -560,6 +656,301 @@ fn reactor(r: Arc<Registry>) {
                 libc::read(r.wake.as_raw_fd(), (&mut v as *mut u64).cast(), 8);
             }
         }
+    }
+}
+
+impl Registry {
+    fn release_port(&self, id: u64) {
+        self.ports.lock().unwrap().retain(|_, owner| *owner != id);
+    }
+
+    fn reserve_port(&self, id: u64, requested: u16) -> Result<u16> {
+        let mut ports = self.ports.lock().map_err(|_| libc::EIO)?;
+        let live = self.live_ids()?;
+        ports.retain(|_, owner| live.contains(owner));
+        let port = if requested == 0 {
+            (49152..=65535)
+                .find(|p| !ports.contains_key(p))
+                .ok_or(libc::EADDRNOTAVAIL)?
+        } else {
+            requested
+        };
+        if ports.contains_key(&port) {
+            return Err(libc::EADDRINUSE);
+        }
+        ports.insert(port, id);
+        Ok(port)
+    }
+}
+
+fn port(address: Address) -> u16 {
+    u16::from_be_bytes([address[4], address[5]])
+}
+
+fn address(ip: [u8; 4], port: u16) -> Address {
+    let bytes = port.to_be_bytes();
+    [ip[0], ip[1], ip[2], ip[3], bytes[0], bytes[1]]
+}
+
+fn read_address(r: &Req) -> Result<Address> {
+    if r.arg(2) != 16 {
+        return Err(libc::EINVAL);
+    }
+    let a = r.read(r.arg(1), 16)?;
+    if a[..2] != (libc::AF_INET as u16).to_ne_bytes() {
+        return Err(libc::EAFNOSUPPORT);
+    }
+    Ok([a[4], a[5], a[6], a[7], a[2], a[3]])
+}
+
+fn write_address(r: &Req, addr: Address) -> Result<()> {
+    let mut raw = [0u8; 16];
+    raw[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
+    raw[2..4].copy_from_slice(&addr[4..]);
+    raw[4..8].copy_from_slice(&addr[..4]);
+    let room = u32::from_ne_bytes(r.read(r.arg(2), 4)?.try_into().map_err(|_| libc::EFAULT)?) as usize;
+    r.valid()?;
+    r.write(r.arg(1), &raw[..room.min(16)])?;
+    r.write(r.arg(2), &16u32.to_ne_bytes())?;
+    Ok(())
+}
+
+fn bind_local(r: &Req, id: u64, record: &Record) -> Result<Outcome> {
+    if !local_enabled() {
+        return Err(libc::EOPNOTSUPP);
+    }
+    let requested = read_address(r)?;
+    let ip: [u8; 4] = requested[..4].try_into().unwrap();
+    let p = port(requested);
+    // Wildcard means the virtual namespace only. Neither DNS nor protected
+    // low ports can become listeners. Never bind an Android INET socket.
+    if ip != LOOPBACK && ip != [0; 4] {
+        return Err(libc::EADDRNOTAVAIL);
+    }
+    if p != 0 && p < 1024 {
+        return Err(libc::EACCES);
+    }
+    let reg = registry()?;
+    let mut state = record.state.lock().map_err(|_| libc::EIO)?;
+    if !matches!(*state, State::New { .. }) {
+        return Err(libc::EINVAL);
+    }
+    r.valid()?;
+    let p = reg.reserve_port(id, p)?;
+    let State::New { peer, .. } = std::mem::replace(&mut *state, State::Closed) else {
+        unreachable!()
+    };
+    *state = State::Bound {
+        peer,
+        address: address(ip, p),
+    };
+    reg.wake();
+    Ok(Outcome::Value(Ok(0)))
+}
+
+fn listen_local(r: &Req, id: u64, record: &Record) -> Result<Outcome> {
+    if !local_enabled() {
+        return Err(libc::EOPNOTSUPP);
+    }
+    let reg = registry()?;
+    let mut state = record.state.lock().map_err(|_| libc::EIO)?;
+    let backlog = (r.arg(1) as i32).clamp(1, MAX_BACKLOG as i32) as usize;
+    r.valid()?;
+    if let State::Listening { backlog: current, .. } = &mut *state {
+        *current = backlog;
+        return Ok(Outcome::Value(Ok(0)));
+    }
+    if matches!(*state, State::New { .. }) {
+        let p = reg.reserve_port(id, 0)?;
+        let State::New { peer, .. } = std::mem::replace(&mut *state, State::Closed) else {
+            unreachable!()
+        };
+        *state = State::Bound {
+            peer,
+            address: address([0; 4], p),
+        };
+    }
+    if !matches!(*state, State::Bound { .. }) {
+        return Err(libc::EINVAL);
+    }
+    let State::Bound { peer, address } = std::mem::replace(&mut *state, State::Closed) else {
+        unreachable!()
+    };
+    *state = State::Listening {
+        peer,
+        address,
+        backlog,
+        queue: VecDeque::new(),
+    };
+    reg.wake();
+    Ok(Outcome::Value(Ok(0)))
+}
+
+fn connect_local(r: &Req, id: u64, record: &Record, dest: Address) -> Result<Outcome> {
+    let reg = registry()?;
+    if port(dest) < 1024 {
+        return Err(libc::EACCES);
+    }
+    let target = reg
+        .ports
+        .lock()
+        .map_err(|_| libc::EIO)?
+        .get(&port(dest))
+        .copied()
+        .ok_or(libc::ECONNREFUSED)?;
+    if target == id {
+        return Err(libc::EINVAL);
+    }
+    let server = reg.get(target).ok_or(libc::ECONNREFUSED)?;
+    let mut client_state = record.state.lock().map_err(|_| libc::EIO)?;
+    if !matches!(*client_state, State::New { .. }) {
+        return Err(libc::EISCONN);
+    }
+    let mut server_state = server.state.lock().map_err(|_| libc::EIO)?;
+    let State::Listening {
+        peer: signal,
+        backlog,
+        queue,
+        ..
+    } = &mut *server_state
+    else {
+        return Err(libc::ECONNREFUSED);
+    };
+    if dead_peer(signal) {
+        return Err(libc::ECONNREFUSED);
+    }
+    if queue.len() >= *backlog {
+        return Err(libc::EAGAIN);
+    }
+    r.valid()?;
+    let source = address(LOOPBACK, reg.reserve_port(id, 0)?);
+    let State::New { peer, filler } = std::mem::replace(&mut *client_state, State::Closed) else {
+        unreachable!()
+    };
+    if let Err(e) = drain_gate(&peer, filler) {
+        reg.release_port(id);
+        *client_state = State::Failed { error: e };
+        return Err(e);
+    }
+    let n = unsafe {
+        libc::send(
+            signal.as_raw_fd(),
+            [1u8].as_ptr().cast(),
+            1,
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        )
+    };
+    if n != 1 {
+        reg.release_port(id);
+        *client_state = State::Failed {
+            error: libc::ECONNREFUSED,
+        };
+        return Err(libc::ECONNREFUSED);
+    }
+    queue.push_back(Incoming {
+        endpoint: peer,
+        source,
+        destination: dest,
+    });
+    *client_state = State::LocalConnected {
+        local: source,
+        remote: dest,
+    };
+    reg.wake();
+    Ok(Outcome::Value(Ok(0)))
+}
+
+fn try_accept(r: &Req, id: u64, flags: i32, reg: &Registry) -> Result<Outcome> {
+    let fd = duplicate(r)?;
+    if cookie(&fd)? != id {
+        return Err(libc::EBADF);
+    }
+    let record = reg.get(id).ok_or(libc::EBADF)?;
+    let mut state = record.state.lock().map_err(|_| libc::EIO)?;
+    let State::Listening { queue, .. } = &mut *state else {
+        return Err(libc::EINVAL);
+    };
+    let incoming = queue.front().ok_or(libc::EAGAIN)?;
+    let mut sockets = reg.sockets.lock().map_err(|_| libc::EIO)?;
+    if sockets.len() >= MAX_SOCKETS {
+        return Err(libc::EMFILE);
+    }
+    r.valid()?;
+    if r.arg(1) != 0 {
+        write_address(r, incoming.source)?;
+    }
+    let new_id = cookie(&incoming.endpoint)?;
+    let status =
+        sys::check(unsafe { libc::fcntl(incoming.endpoint.as_raw_fd(), libc::F_GETFL) } as i64)? as i32;
+    let new_status = if flags & libc::SOCK_NONBLOCK != 0 {
+        status | libc::O_NONBLOCK
+    } else {
+        status & !libc::O_NONBLOCK
+    };
+    sys::check(unsafe { libc::fcntl(incoming.endpoint.as_raw_fd(), libc::F_SETFL, new_status) } as i64)?;
+    reg.track(&incoming.endpoint, new_id)?;
+    let mut token = 0u8;
+    // A listener's readiness byte is solely a wake-up; its queue is the
+    // authority. A caller that reads from its own listener cannot escape it.
+    let n = unsafe {
+        libc::recv(
+            fd.as_raw_fd(),
+            (&mut token as *mut u8).cast(),
+            1,
+            libc::MSG_DONTWAIT,
+        )
+    };
+    if n != 1 || token != 1 {
+        queue.pop_front();
+        return Err(libc::ECONNABORTED);
+    }
+    let incoming = queue.pop_front().unwrap();
+    sockets.insert(
+        new_id,
+        Arc::new(Record {
+            state: Mutex::new(State::LocalConnected {
+                local: incoming.destination,
+                remote: incoming.source,
+            }),
+            changed: Condvar::new(),
+            reuse: AtomicBool::new(false),
+        }),
+    );
+    Ok(Outcome::Fd {
+        fd: incoming.endpoint.into_raw_fd(),
+        cloexec: flags & libc::SOCK_CLOEXEC != 0,
+    })
+}
+
+fn accept_local(r: &Req, id: u64, fd: &OwnedFd, flags: i32) -> Result<Outcome> {
+    if !local_enabled() {
+        return Err(libc::EOPNOTSUPP);
+    }
+    if flags & !(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) != 0 {
+        return Err(libc::EINVAL);
+    }
+    let reg = registry()?;
+    match try_accept(r, id, flags, reg) {
+        Err(libc::EAGAIN) => {
+            let status = sys::check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) } as i64)? as i32;
+            if status & libc::O_NONBLOCK != 0 {
+                return Err(libc::EAGAIN);
+            }
+            // A bounded queue serves waiting accept calls from the existing
+            // reactor; no notification worker or extra thread is held.
+            let mut accepts = reg.accepts.lock().map_err(|_| libc::EIO)?;
+            if accepts.len() >= MAX_ACCEPT_WAITERS {
+                return Err(libc::EAGAIN);
+            }
+            accepts.push(WaitingAccept {
+                request: DeferredReq::new(r),
+                listener: id,
+                flags,
+            });
+            reg.wake();
+            Ok(Outcome::Replied)
+        }
+        other => other,
     }
 }
 
@@ -585,6 +976,7 @@ fn make(r: &Req) -> Result<Outcome> {
         Arc::new(Record {
             state: Mutex::new(State::New { peer, filler }),
             changed: Condvar::new(),
+            reuse: AtomicBool::new(false),
         }),
     );
     drop(sockets);
@@ -595,7 +987,7 @@ fn make(r: &Req) -> Result<Outcome> {
     })
 }
 
-fn connect(r: &Req, fd: OwnedFd, record: Arc<Record>) -> Result<Outcome> {
+fn connect(r: &Req, id: u64, fd: OwnedFd, record: Arc<Record>) -> Result<Outcome> {
     if r.arg(2) != 16 {
         return Err(libc::EINVAL);
     }
@@ -608,6 +1000,9 @@ fn connect(r: &Req, fd: OwnedFd, record: Arc<Record>) -> Result<Outcome> {
         return Err(libc::EINVAL);
     }
     let destination = [address[4], address[5], address[6], address[7], port[0], port[1]];
+    if local_enabled() && destination[..4] == LOOPBACK {
+        return connect_local(r, id, &record, destination);
+    }
     if !registry()?.alive.load(Ordering::Acquire) {
         return Err(libc::EIO);
     }
@@ -618,7 +1013,7 @@ fn connect(r: &Req, fd: OwnedFd, record: Arc<Record>) -> Result<Outcome> {
     if !matches!(*state, State::New { .. }) {
         return Err(match &*state {
             State::Pending { .. } => libc::EALREADY,
-            State::Connected { .. } => libc::EISCONN,
+            State::Connected { .. } | State::LocalConnected { .. } => libc::EISCONN,
             State::Failed { error, .. } => {
                 if *error == 0 {
                     libc::ECONNABORTED
@@ -703,6 +1098,12 @@ fn get_option(r: &Req, fd: &OwnedFd, record: &Record) -> Result<Outcome> {
     let value = match (level, opt) {
         (libc::IPPROTO_TCP, libc::TCP_NODELAY) => 1,
         (libc::SOL_SOCKET, libc::SO_KEEPALIVE) if dns_enabled() => 0,
+        (libc::SOL_SOCKET, libc::SO_REUSEADDR) if local_enabled() => {
+            record.reuse.load(Ordering::Acquire) as i32
+        }
+        (libc::SOL_SOCKET, libc::SO_ACCEPTCONN) if local_enabled() => {
+            matches!(*state, State::Listening { .. }) as i32
+        }
         (libc::SOL_SOCKET, libc::SO_ERROR) => match &*state {
             State::Failed { error } => *error,
             _ => 0,
@@ -728,12 +1129,22 @@ fn get_option(r: &Req, fd: &OwnedFd, record: &Record) -> Result<Outcome> {
     Ok(Outcome::Value(Ok(0)))
 }
 
-fn set_option(r: &Req) -> Result<Outcome> {
+fn set_option(r: &Req, record: &Record) -> Result<Outcome> {
     if !dns_enabled() {
         return Err(libc::ENOPROTOOPT);
     }
     let level = r.arg(1) as i32;
     let opt = r.arg(2) as i32;
+    if local_enabled() && level == libc::SOL_SOCKET && opt == libc::SO_REUSEADDR {
+        if r.arg(4) < 4 {
+            return Err(libc::EINVAL);
+        }
+        let value = i32::from_ne_bytes(r.read(r.arg(3), 4)?.try_into().map_err(|_| libc::EFAULT)?);
+        r.valid()?;
+        // Port ownership remains exclusive; no SO_REUSEPORT sharing.
+        record.reuse.store(value != 0, Ordering::Release);
+        return Ok(Outcome::Value(Ok(0)));
+    }
     if !matches!(
         (level, opt),
         (libc::IPPROTO_TCP, libc::TCP_NODELAY) | (libc::SOL_SOCKET, libc::SO_KEEPALIVE)
@@ -756,22 +1167,20 @@ fn set_option(r: &Req) -> Result<Outcome> {
 
 fn get_name(r: &Req, record: &Record, remote: bool) -> Result<Outcome> {
     let state = record.state.lock().map_err(|_| libc::EIO)?;
-    let mut addr = [0u8; 16];
-    addr[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
-    if remote {
-        match &*state {
-            State::Connected { destination, .. } => {
-                addr[2..4].copy_from_slice(&destination[4..]);
-                addr[4..8].copy_from_slice(&destination[..4]);
+    let addr = match &*state {
+        State::LocalConnected { local, remote: other } => {
+            if remote {
+                *other
+            } else {
+                *local
             }
-            _ => return Err(libc::ENOTCONN),
         }
-    }
-    // SOCKS broker's reply deliberately supplies no real local endpoint.
-    let room = u32::from_ne_bytes(r.read(r.arg(2), 4)?.try_into().map_err(|_| libc::EFAULT)?) as usize;
-    r.valid()?;
-    r.write(r.arg(1), &addr[..room.min(16)])?;
-    r.write(r.arg(2), &16u32.to_ne_bytes())?;
+        State::Bound { address, .. } | State::Listening { address, .. } if !remote => *address,
+        State::Connected { destination, .. } if remote => *destination,
+        _ if remote => return Err(libc::ENOTCONN),
+        _ => [0; 6],
+    };
+    write_address(r, addr)?;
     Ok(Outcome::Value(Ok(0)))
 }
 
@@ -785,7 +1194,7 @@ pub(crate) fn dispatch(r: &Req, nr: i64) -> Option<Result<Outcome>> {
     }
     if !matches!(
         nr,
-        CONNECT | GETSOCKOPT | SETSOCKOPT | BIND | LISTEN | GETSOCKNAME | GETPEERNAME
+        CONNECT | GETSOCKOPT | SETSOCKOPT | BIND | LISTEN | GETSOCKNAME | GETPEERNAME | ACCEPT | ACCEPT4
     ) {
         return None;
     }
@@ -795,12 +1204,14 @@ pub(crate) fn dispatch(r: &Req, nr: i64) -> Option<Result<Outcome>> {
     let reg = REGISTRY.get()?.as_ref()?;
     let record = reg.get(id)?;
     Some(match nr {
-        CONNECT => connect(r, fd, record),
+        CONNECT => connect(r, id, fd, record),
         GETSOCKOPT => get_option(r, &fd, &record),
         // Buffer resizing and local listeners are not
         // supported by this narrow experiment; do not pretend they worked.
-        SETSOCKOPT => set_option(r),
-        BIND | LISTEN => Err(libc::EOPNOTSUPP),
+        SETSOCKOPT => set_option(r, &record),
+        BIND => bind_local(r, id, &record),
+        LISTEN => listen_local(r, id, &record),
+        ACCEPT | ACCEPT4 => accept_local(r, id, &fd, if nr == ACCEPT4 { r.arg(3) as i32 } else { 0 }),
         GETSOCKNAME => get_name(r, &record, false),
         GETPEERNAME => get_name(r, &record, true),
         _ => Err(libc::ENOSYS),
@@ -864,6 +1275,7 @@ mod tests {
                 },
             }),
             changed: Condvar::new(),
+            reuse: AtomicBool::new(false),
         });
         r.track(&guest, cookie(&guest).unwrap()).unwrap();
         r.sockets

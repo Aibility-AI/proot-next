@@ -117,6 +117,75 @@ pub(crate) struct Req<'a> {
     view: OnceCell<Arc<View>>,
 }
 
+/// Owned notification for a bounded, reactor-driven virtual accept.
+#[cfg(feature = "android-workbench")]
+pub(crate) struct DeferredReq {
+    ctx: Arc<Ctx>,
+    listener: i32,
+    id: u64,
+    pid: u32,
+    args: [u64; 6],
+    raw_nr: i32,
+    abi: Abi,
+    variant: Variant,
+}
+
+#[cfg(feature = "android-workbench")]
+impl DeferredReq {
+    pub(crate) fn new(r: &Req) -> Self {
+        r.taken();
+        Self {
+            ctx: r.ctx.clone(),
+            listener: r.listener,
+            id: r.id,
+            pid: r.pid,
+            args: r.args,
+            raw_nr: r.raw_nr,
+            abi: r.abi,
+            variant: r.variant,
+        }
+    }
+
+    /// Return true once the notification is answered or withdrawn.
+    pub(crate) fn try_serve(&self, f: impl FnOnce(&Req) -> Option<Result<Outcome>>) -> bool {
+        let r = Req {
+            ctx: &self.ctx,
+            listener: self.listener,
+            id: self.id,
+            pid: self.pid,
+            args: self.args,
+            raw_nr: self.raw_nr,
+            waited: true,
+            abi: self.abi,
+            variant: self.variant,
+            view: OnceCell::new(),
+        };
+        if r.valid().is_err() {
+            return true;
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&r))) {
+            Ok(None) => false,
+            Ok(Some(Ok(Outcome::Fd { fd, cloexec }))) => {
+                deliver(&r, Answer::Fd(unsafe { OwnedFd::from_raw_fd(fd) }, cloexec));
+                true
+            }
+            Ok(Some(Ok(Outcome::Value(value)))) => {
+                deliver(&r, Answer::Value(value));
+                true
+            }
+            Ok(Some(Err(DROPPED))) => true,
+            Ok(Some(Err(e))) => {
+                deliver(&r, Answer::Value(Err(e)));
+                true
+            }
+            _ => {
+                deliver(&r, Answer::Value(Err(libc::EIO)));
+                true
+            }
+        }
+    }
+}
+
 impl<'a> Req<'a> {
     pub fn arg(&self, i: usize) -> u64 {
         self.args[i]

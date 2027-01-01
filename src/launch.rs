@@ -237,6 +237,9 @@ fn supervise(config: Config) -> Result<i32, String> {
             workbench_trace.retain(|n| *n != nr::CONNECT);
             if crate::android::transparent_tcp::enabled() {
                 notify_list.push(nr::SETSOCKOPT);
+                if crate::android::transparent_tcp::local_enabled() {
+                    notify_list.push(nr::ACCEPT);
+                }
             }
         }
     }
