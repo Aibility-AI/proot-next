@@ -458,6 +458,11 @@ fn registry() -> Result<&'static Arc<Registry>> {
                 .spawn(move || {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reactor(copy.clone())));
                     copy.alive.store(false, Ordering::Release);
+                    // A failed reactor must complete every deferred accept,
+                    // not leave a guest thread stuck in seccomp notification.
+                    for waiting in copy.accepts.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
+                        waiting.request.try_serve(|_| Some(Err(libc::EIO)));
+                    }
                     let records: Vec<_> = copy
                         .sockets
                         .lock()
@@ -939,6 +944,9 @@ fn accept_local(r: &Req, id: u64, fd: &OwnedFd, flags: i32) -> Result<Outcome> {
             // A bounded queue serves waiting accept calls from the existing
             // reactor; no notification worker or extra thread is held.
             let mut accepts = reg.accepts.lock().map_err(|_| libc::EIO)?;
+            if !reg.alive.load(Ordering::Acquire) {
+                return Err(libc::EIO);
+            }
             if accepts.len() >= MAX_ACCEPT_WAITERS {
                 return Err(libc::EAGAIN);
             }
