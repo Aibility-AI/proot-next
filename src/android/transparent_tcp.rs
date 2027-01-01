@@ -607,6 +607,9 @@ fn connect(r: &Req, fd: OwnedFd, record: Arc<Record>) -> Result<Outcome> {
             State::Connected { .. } => return Ok(Outcome::Value(Ok(0))),
             State::Failed { error, .. } => {
                 let e = *error;
+                if let Ok(fd) = duplicate(r) {
+                    let _ = clear_native_error(&fd);
+                }
                 *state = State::Failed {
                     error: 0,
                     at: Instant::now(),
@@ -626,7 +629,22 @@ fn connect(r: &Req, fd: OwnedFd, record: Arc<Record>) -> Result<Outcome> {
     }
 }
 
-fn get_option(r: &Req, record: &Record) -> Result<Outcome> {
+fn clear_native_error(fd: &OwnedFd) -> Result<()> {
+    let mut error = 0i32;
+    let mut size = 4u32;
+    sys::check(unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&mut error as *mut i32).cast(),
+            &mut size,
+        )
+    } as i64)?;
+    Ok(())
+}
+
+fn get_option(r: &Req, fd: &OwnedFd, record: &Record) -> Result<Outcome> {
     if r.arg(1) as i32 != libc::SOL_SOCKET {
         return Err(libc::ENOPROTOOPT);
     }
@@ -654,6 +672,10 @@ fn get_option(r: &Req, record: &Record) -> Result<Outcome> {
     r.write(r.arg(3), &value.to_ne_bytes()[..n])?;
     r.write(r.arg(4), &(n as u32).to_ne_bytes())?;
     if opt == libc::SO_ERROR && value != 0 {
+        // The discarded artificial send queue may set a Unix ECONNRESET.
+        // Consume that private implementation error when the virtual one
+        // is consumed, so a second SO_ERROR does not observe it.
+        clear_native_error(fd)?;
         *state = State::Failed {
             error: 0,
             at: Instant::now(),
@@ -705,7 +727,7 @@ pub(crate) fn dispatch(r: &Req, nr: i64) -> Option<Result<Outcome>> {
     let record = reg.get(id)?;
     Some(match nr {
         CONNECT => connect(r, fd, record),
-        GETSOCKOPT => get_option(r, &record),
+        GETSOCKOPT => get_option(r, &fd, &record),
         // Buffer resizing and local listeners are not
         // supported by this narrow experiment; do not pretend they worked.
         SETSOCKOPT => Err(libc::ENOPROTOOPT),
