@@ -682,13 +682,7 @@ fn get_option(r: &Req, fd: &OwnedFd, record: &Record) -> Result<Outcome> {
     let mut state = record.state.lock().map_err(|_| libc::EIO)?;
     let value = match opt {
         libc::SO_ERROR => match &*state {
-            State::Failed { error, .. } => {
-                if *error == 0 {
-                    libc::ECONNABORTED
-                } else {
-                    *error
-                }
-            }
+            State::Failed { error } => *error,
             _ => 0,
         },
         libc::SO_DOMAIN => libc::AF_INET,
