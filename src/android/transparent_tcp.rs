@@ -13,7 +13,7 @@ use super::socket::{duplicate, new_stream, nonblock, peer, unix_address, valid_k
 use crate::sys::{self, Result};
 use crate::syscall::notify::{Outcome, Req};
 use crate::syscall::nr::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::{
@@ -24,7 +24,6 @@ use std::time::{Duration, Instant};
 
 const MAX_SOCKETS: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
-const FAILED_RETENTION: Duration = Duration::from_secs(30);
 const SO_COOKIE_LINUX: i32 = 57;
 static REGISTRY: OnceLock<Option<Arc<Registry>>> = OnceLock::new();
 
@@ -317,7 +316,6 @@ enum State {
     },
     Failed {
         error: i32,
-        at: Instant,
     },
     Closed,
 }
@@ -329,6 +327,7 @@ struct Record {
 struct Registry {
     sockets: Mutex<HashMap<u64, Arc<Record>>>,
     wake: OwnedFd,
+    lifetime: OwnedFd,
     alive: AtomicBool,
 }
 impl Registry {
@@ -337,6 +336,36 @@ impl Registry {
         unsafe {
             libc::write(self.wake.as_raw_fd(), (&one as *const u64).cast(), 8);
         }
+    }
+    // Linux automatically removes an epoll interest when the last descriptor
+    // referring to its open file description closes, including fork/dup and
+    // SCM_RIGHTS aliases. Register with no data readiness interest and read
+    // only this private epoll's fdinfo to retire terminal socket metadata.
+    fn track(&self, fd: &OwnedFd, id: u64) -> Result<()> {
+        let mut event = libc::epoll_event { events: 0, u64: id };
+        sys::check(unsafe {
+            libc::epoll_ctl(
+                self.lifetime.as_raw_fd(),
+                libc::EPOLL_CTL_ADD,
+                fd.as_raw_fd(),
+                &mut event,
+            )
+        } as i64)?;
+        Ok(())
+    }
+    fn live_ids(&self) -> Result<HashSet<u64>> {
+        let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", self.lifetime.as_raw_fd()))
+            .map_err(|_| libc::EIO)?;
+        let mut live = HashSet::new();
+        for line in text.lines().filter(|l| l.starts_with("tfd:")) {
+            let data = line
+                .split_whitespace()
+                .skip_while(|s| *s != "data:")
+                .nth(1)
+                .ok_or(libc::EIO)?;
+            live.insert(u64::from_str_radix(data, 16).map_err(|_| libc::EIO)?);
+        }
+        Ok(live)
     }
     fn get(&self, id: u64) -> Option<Arc<Record>> {
         self.sockets.lock().ok()?.get(&id).cloned()
@@ -350,11 +379,18 @@ fn registry() -> Result<&'static Arc<Registry>> {
             if event < 0 {
                 return None;
             }
+            let wake = unsafe { OwnedFd::from_raw_fd(event) };
+            let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+            if ep < 0 {
+                return None;
+            }
             let r = Arc::new(Registry {
                 sockets: Mutex::new(HashMap::new()),
-                wake: unsafe { OwnedFd::from_raw_fd(event) },
+                wake,
+                lifetime: unsafe { OwnedFd::from_raw_fd(ep) },
                 alive: AtomicBool::new(true),
             });
+            r.live_ids().ok()?;
             let copy = r.clone();
             std::thread::Builder::new()
                 .name("wb-tcp-reactor".into())
@@ -369,10 +405,8 @@ fn registry() -> Result<&'static Arc<Registry>> {
                         .cloned()
                         .collect();
                     for record in records {
-                        *record.state.lock().unwrap_or_else(|p| p.into_inner()) = State::Failed {
-                            error: libc::EIO,
-                            at: Instant::now(),
-                        };
+                        *record.state.lock().unwrap_or_else(|p| p.into_inner()) =
+                            State::Failed { error: libc::EIO };
                         record.changed.notify_all();
                     }
                 })
@@ -408,6 +442,7 @@ fn reactor(r: Arc<Registry>) {
             revents: 0,
         }];
         let mut pending = false;
+        let mut live_ids: Option<HashSet<u64>> = None;
         for (id, record) in snapshot {
             let mut state = record.state.lock().unwrap();
             let old = std::mem::replace(&mut *state, State::Closed);
@@ -437,10 +472,7 @@ fn reactor(r: Arc<Registry>) {
                             Ok(true) => {
                                 if let Err(error) = drain_gate(&peer, filler) {
                                     record.changed.notify_all();
-                                    State::Failed {
-                                        error,
-                                        at: Instant::now(),
-                                    }
+                                    State::Failed { error }
                                 } else {
                                     let destination: [u8; 6] = handshake.request[4..].try_into().unwrap();
                                     let flow = Flow::new(peer, handshake.stream, BridgeKind::Socks);
@@ -465,10 +497,7 @@ fn reactor(r: Arc<Registry>) {
                             }
                             Err(error) => {
                                 record.changed.notify_all();
-                                State::Failed {
-                                    error,
-                                    at: Instant::now(),
-                                }
+                                State::Failed { error }
                             }
                         }
                     }
@@ -484,17 +513,23 @@ fn reactor(r: Arc<Registry>) {
                         State::Closed
                     }
                 }
-                State::Failed { error, at } if error != 0 && at.elapsed() < FAILED_RETENTION => {
-                    pending = true;
-                    State::Failed { error, at }
-                }
-                _ => State::Closed,
+                State::Failed { error } => State::Failed { error },
+                State::Closed => State::Closed,
             };
-            let closed = matches!(next, State::Closed);
+            let terminal = matches!(next, State::Closed | State::Failed { .. });
             *state = next;
             drop(state);
-            if closed {
-                r.sockets.lock().unwrap().remove(&id);
+            if terminal {
+                pending = true;
+                if live_ids.is_none() {
+                    match r.live_ids() {
+                        Ok(ids) => live_ids = Some(ids),
+                        Err(_) => return,
+                    }
+                }
+                if !live_ids.as_ref().unwrap().contains(&id) {
+                    r.sockets.lock().unwrap().remove(&id);
+                }
             }
         }
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, if pending { 250 } else { 1000 }) };
@@ -522,6 +557,7 @@ fn make(r: &Req) -> Result<Outcome> {
     }
     let (guest, peer, filler) = pair_gate(kind)?;
     let id = cookie(&guest)?;
+    reg.track(&guest, id)?;
     let mut sockets = reg.sockets.lock().map_err(|_| libc::EIO)?;
     if sockets.len() >= MAX_SOCKETS {
         return Err(libc::EMFILE);
@@ -586,10 +622,7 @@ fn connect(r: &Req, fd: OwnedFd, record: Arc<Record>) -> Result<Outcome> {
                 }
             }
             Err(error) => {
-                *state = State::Failed {
-                    error,
-                    at: Instant::now(),
-                };
+                *state = State::Failed { error };
                 return Err(error);
             }
         }
@@ -610,10 +643,7 @@ fn connect(r: &Req, fd: OwnedFd, record: Arc<Record>) -> Result<Outcome> {
                 if let Ok(fd) = duplicate(r) {
                     let _ = clear_native_error(&fd);
                 }
-                *state = State::Failed {
-                    error: 0,
-                    at: Instant::now(),
-                };
+                *state = State::Failed { error: 0 };
                 registry()?.wake();
                 return Err(e);
             }
@@ -676,10 +706,7 @@ fn get_option(r: &Req, fd: &OwnedFd, record: &Record) -> Result<Outcome> {
         // Consume that private implementation error when the virtual one
         // is consumed, so a second SO_ERROR does not observe it.
         clear_native_error(fd)?;
-        *state = State::Failed {
-            error: 0,
-            at: Instant::now(),
-        };
+        *state = State::Failed { error: 0 };
         registry()?.wake();
     }
     Ok(Outcome::Value(Ok(0)))
@@ -796,6 +823,7 @@ mod tests {
             }),
             changed: Condvar::new(),
         });
+        r.track(&guest, cookie(&guest).unwrap()).unwrap();
         r.sockets
             .lock()
             .unwrap()
@@ -868,14 +896,38 @@ mod tests {
                 ..
             }
         ));
-        *state = State::Failed {
-            error: 0,
-            at: Instant::now(),
-        };
+        *state = State::Failed { error: 0 };
         drop(state);
         drop(guest);
         drop(server);
         r.wake();
+
+        // Keep a failed connection's error for the entire open-file lifetime,
+        // even if the original fd is gone and only a duplicate survives.
+        let (guest, mut server, record) = simulated(r);
+        let id = cookie(&guest).unwrap();
+        let alias = unsafe { libc::dup(guest.as_raw_fd()) };
+        assert!(alias >= 0);
+        let alias = unsafe { OwnedFd::from_raw_fd(alias) };
+        fixture_hello(&mut server);
+        fixture_reply(&mut server, 5);
+        assert_ne!(poll_ready(&guest, 1000), 0);
+        drop(guest);
+        drop(server);
+        assert!(r.live_ids().unwrap().contains(&id));
+        assert!(matches!(
+            *record.state.lock().unwrap(),
+            State::Failed {
+                error: libc::ECONNREFUSED
+            }
+        ));
+        drop(alias);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while r.get(id).is_some() {
+            assert!(Instant::now() < deadline, "terminal alias record leaked");
+            r.wake();
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         // Controlled fixture has no actual external sockets and deliberately
         // exceeds the Android broker's separate 64-flow production limit.
